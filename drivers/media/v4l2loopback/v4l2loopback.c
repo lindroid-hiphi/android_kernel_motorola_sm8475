@@ -902,7 +902,6 @@ static int vidioc_querycap(struct file *file, void *fh,
 			   struct v4l2_capability *cap)
 {
 	struct v4l2_loopback_device *dev = v4l2loopback_getdevice(file);
-	struct v4l2_loopback_opener *opener = v4l2l_f_to_opener(file, fh);
 	int device_nr = v4l2loopback_get_vdev_nr(dev->vdev);
 	__u32 capabilities = V4L2_CAP_STREAMING | V4L2_CAP_READWRITE;
 
@@ -914,12 +913,7 @@ static int vidioc_querycap(struct file *file, void *fh,
 	if (dev->announce_all_caps) {
 		capabilities |= V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_VIDEO_OUTPUT;
 	} else {
-		if (opener->io_method == V4L2L_IO_TIMEOUT ||
-		    (has_output_token(dev->stream_tokens) &&
-		     !dev->keep_format)) {
-			capabilities |= V4L2_CAP_VIDEO_OUTPUT;
-		} else
-			capabilities |= V4L2_CAP_VIDEO_CAPTURE;
+		capabilities |= V4L2_CAP_VIDEO_CAPTURE;
 	}
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 7, 0)
