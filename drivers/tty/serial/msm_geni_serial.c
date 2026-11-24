@@ -2826,6 +2826,7 @@ static void msm_geni_serial_shutdown(struct uart_port *uport)
 			msm_geni_serial_power_on(uport);
 
 		msm_geni_serial_stop_tx(uport);
+		msm_geni_serial_stop_rx(uport);
 	}
 
 	if (msm_port->pm_auto_suspend_disable)
