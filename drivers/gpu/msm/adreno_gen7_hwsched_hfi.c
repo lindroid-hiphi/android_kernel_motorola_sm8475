@@ -566,6 +566,12 @@ static void process_ctx_bad(struct adreno_device *adreno_dev)
 {
 	struct gen7_gmu_device *gmu = to_gen7_gmu(adreno_dev);
 
+	if (adreno_dev && adreno_dev->hwsched.ctxt_bad) {
+		struct hfi_context_bad_cmd *bad = adreno_dev->hwsched.ctxt_bad;
+		pr_emerg("GPU_FAULT: err=%u ctxt=%u ts=%u\n",
+			 bad->error, bad->gc.ctxt_id, bad->gc.ts);
+	}
+
 	if (GMU_VER_MINOR(gmu->ver.hfi) < 2)
 		log_gpu_fault_legacy(adreno_dev);
 	else

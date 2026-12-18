@@ -3,6 +3,7 @@
 #include <linux/kernel.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
+#include <linux/pid_namespace.h>
 #include <linux/of_address.h>
 #include <linux/of_iommu.h>
 #include <linux/dma-direct.h> /* for bus_dma_region */
@@ -324,6 +325,13 @@ void of_device_uevent(struct device *dev, struct kobj_uevent_env *env)
 		add_uevent_var(env, "OF_COMPATIBLE_%d=%s", seen, compat);
 		seen++;
 	}
+#ifdef CONFIG_QCOM_KGSL_MSM_DRM_SHIM
+	if (task_active_pid_ns(current) != &init_pid_ns &&
+	    of_device_is_compatible(dev->of_node, "qcom,sde-kms")) {
+		add_uevent_var(env, "OF_COMPATIBLE_%d=qcom,adreno", seen);
+		seen++;
+	}
+#endif
 	add_uevent_var(env, "OF_COMPATIBLE_N=%d", seen);
 
 	seen = 0;

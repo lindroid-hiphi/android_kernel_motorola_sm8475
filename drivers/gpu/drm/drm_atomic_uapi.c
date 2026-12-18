@@ -37,6 +37,7 @@
 #include <linux/uaccess.h>
 #include <linux/sync_file.h>
 #include <linux/file.h>
+#include <linux/delay.h>
 
 #include "drm_crtc_internal.h"
 
@@ -1286,6 +1287,68 @@ static void complete_signaling(struct drm_device *dev,
 	kfree(fence_state);
 }
 
+extern void drm_lindroid_trigger_handoff_reset(struct drm_device *dev);
+
+static int drm_lindroid_noop_atomic(struct drm_device *dev, struct drm_mode_atomic *arg)
+{
+	uint32_t __user *objs_ptr = u64_to_user_ptr(arg->objs_ptr);
+	uint32_t __user *count_props_ptr = u64_to_user_ptr(arg->count_props_ptr);
+	uint32_t __user *props_ptr = u64_to_user_ptr(arg->props_ptr);
+	uint64_t __user *prop_values_ptr = u64_to_user_ptr(arg->prop_values_ptr);
+	unsigned int i, j, copied_props = 0;
+
+	{
+		static bool noop_logged;
+		if (!noop_logged) { noop_logged = true; pr_emerg("drm_uapi: first host noop_atomic pid=%d objs=%u\n", current->pid, arg->count_objs); }
+	}
+	drm_lindroid_trigger_handoff_reset(dev);
+
+
+	for (i = 0; i < arg->count_objs; i++) {
+		uint32_t obj_id, count_props;
+		struct drm_mode_object *obj;
+
+		if (get_user(obj_id, objs_ptr + i) ||
+		    get_user(count_props, count_props_ptr + i))
+			return 0;
+
+		obj = drm_mode_object_find(dev, NULL, obj_id, DRM_MODE_OBJECT_ANY);
+		for (j = 0; j < count_props; j++, copied_props++) {
+			uint32_t prop_id;
+			uint64_t prop_val;
+			struct drm_property *prop;
+
+			if (!obj || get_user(prop_id, props_ptr + copied_props) ||
+			    get_user(prop_val, prop_values_ptr + copied_props))
+				continue;
+
+			prop = drm_mode_obj_find_prop_id(obj, prop_id);
+			if (prop && prop_val &&
+			    (prop == dev->mode_config.prop_out_fence_ptr ||
+			     !strcmp(prop->name, "RETIRE_FENCE"))) {
+				s32 __user *fptr = u64_to_user_ptr(prop_val);
+				int fd = get_unused_fd_flags(O_CLOEXEC);
+				if (fd >= 0) {
+					struct sync_file *sf = sync_file_create(dma_fence_get_stub());
+					if (sf) {
+						put_user(fd, fptr);
+						fd_install(fd, sf->file);
+					} else {
+						put_unused_fd(fd);
+					}
+				}
+			}
+		}
+		if (obj)
+			drm_mode_object_put(obj);
+	}
+	return 0;
+}
+
+extern bool drm_lindroid_container_owns_card0(struct drm_device *dev);
+extern bool drm_lindroid_in_container(void);
+extern void drm_lindroid_wait_handoff_ready(struct drm_device *dev);
+
 int drm_mode_atomic_ioctl(struct drm_device *dev,
 			  void *data, struct drm_file *file_priv)
 {
@@ -1304,6 +1367,10 @@ int drm_mode_atomic_ioctl(struct drm_device *dev,
 	/* disallow for drivers not supporting atomic: */
 	if (!drm_core_check_feature(dev, DRIVER_ATOMIC))
 		return -EOPNOTSUPP;
+
+	drm_lindroid_wait_handoff_ready(dev);
+	if (drm_lindroid_container_owns_card0(dev) && !drm_lindroid_in_container())
+		return drm_lindroid_noop_atomic(dev, arg);
 
 	/* disallow for userspace that has not enabled atomic cap (even
 	 * though this may be a bit overkill, since legacy userspace
@@ -1416,6 +1483,13 @@ retry:
 	if (arg->flags & DRM_MODE_ATOMIC_TEST_ONLY) {
 		ret = drm_atomic_check_only(state);
 	} else if (arg->flags & DRM_MODE_ATOMIC_NONBLOCK) {
+		if (drm_lindroid_container_owns_card0(dev)) {
+			static bool logged_first;
+			if (!logged_first) {
+				logged_first = true;
+				pr_emerg("drm_uapi: first container nonblock commit flags=0x%x objs=%u\n", arg->flags, arg->count_objs);
+			}
+		}
 		ret = drm_atomic_nonblocking_commit(state);
 	} else {
 		if (drm_debug_enabled(DRM_UT_STATE))

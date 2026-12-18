@@ -182,6 +182,15 @@ u32 msm_readl(const void __iomem *addr)
 	return val;
 }
 
+bool msm_use_mmu(struct drm_device *dev)
+{
+	struct msm_drm_private *priv = dev->dev_private;
+
+	/* a2xx comes with its own MMU */
+	return priv->is_a2xx || iommu_present(&platform_bus_type);
+}
+
+#ifndef CONFIG_QCOM_KGSL_MSM_DRM_SHIM
 struct msm_vblank_work {
 	struct work_struct work;
 	int crtc_id;
@@ -313,13 +322,7 @@ static int get_mdp_ver(struct platform_device *pdev)
 
 #include <linux/of_address.h>
 
-bool msm_use_mmu(struct drm_device *dev)
-{
-	struct msm_drm_private *priv = dev->dev_private;
 
-	/* a2xx comes with its own MMU */
-	return priv->is_a2xx || iommu_present(&platform_bus_type);
-}
 
 static int msm_init_vram(struct drm_device *dev)
 {
@@ -1396,3 +1399,5 @@ module_exit(msm_drm_unregister);
 MODULE_AUTHOR("Rob Clark <robdclark@gmail.com");
 MODULE_DESCRIPTION("MSM DRM Driver");
 MODULE_LICENSE("GPL");
+
+#endif /* !CONFIG_QCOM_KGSL_MSM_DRM_SHIM */

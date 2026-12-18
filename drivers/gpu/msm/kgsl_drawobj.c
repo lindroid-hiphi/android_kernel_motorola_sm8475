@@ -1361,6 +1361,18 @@ static int kgsl_drawobj_add_memobject(struct list_head *head,
 	 KGSL_CMDLIST_IB_PREAMBLE)
 
 /* This can only accept MARKEROBJ_TYPE and CMDOBJ_TYPE */
+int kgsl_drawobj_cmd_add_ib_kernel(struct kgsl_drawobj_cmd *cmdobj,
+		u64 gpuaddr, u64 size)
+{
+	struct kgsl_command_object obj = {
+		.gpuaddr = gpuaddr,
+		.size = size,
+		.flags = KGSL_CMDLIST_IB,
+	};
+
+	return kgsl_drawobj_add_memobject(&cmdobj->cmdlist, &obj);
+}
+
 int kgsl_drawobj_cmd_add_cmdlist(struct kgsl_device *device,
 		struct kgsl_drawobj_cmd *cmdobj, void __user *ptr,
 		unsigned int size, unsigned int count)

@@ -128,3 +128,16 @@ config DRM_MSM_DSI_7NM_PHY
 	help
 	  Choose this option if DSI PHY on SM8150/SM8250 is used on the
 	  platform.
+
+config QCOM_KGSL_MSM_DRM_SHIM
+	bool "Compile upstream MSM DRM GPU/GEM/Syncobj engine shimmed to KGSL"
+	depends on DRM
+	select SYNC_FILE
+	select IOMMU_IO_PGTABLE
+	default n
+	help
+	  Compiles the full in-tree upstream MSM DRM GPU, GEM, VMA,
+	  submitqueue, and syncobj engine into the kernel image backed
+	  by Qualcomm KGSL (/dev/kgsl-3d0), allowing unmodified upstream
+	  Debian Mesa Turnip/Zink userspace to run on card0/renderD128
+	  alongside Android HWC.

@@ -16,8 +16,14 @@ struct sg_table *msm_gem_prime_get_sg_table(struct drm_gem_object *obj)
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 	int npages = obj->size >> PAGE_SHIFT;
 
-	if (WARN_ON(!msm_obj->pages))  /* should have already pinned! */
-		return ERR_PTR(-ENOMEM);
+	if (!msm_obj->pages) {
+		struct page **p;
+		mutex_lock(&msm_obj->lock);
+		p = msm_gem_get_pages(obj);
+		mutex_unlock(&msm_obj->lock);
+		if (IS_ERR(p))
+			return ERR_CAST(p);
+	}
 
 	return drm_prime_pages_to_sg(obj->dev, msm_obj->pages, npages);
 }

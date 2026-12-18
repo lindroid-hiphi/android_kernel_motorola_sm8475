@@ -17,6 +17,7 @@
 #include "msm_gem.h"
 #include "msm_gpu.h"
 #include "msm_mmu.h"
+extern struct msm_drm_private *msm_kgsl_shim_get_priv(void);
 
 static void msm_gem_vunmap_locked(struct drm_gem_object *obj);
 
@@ -24,7 +25,7 @@ static void msm_gem_vunmap_locked(struct drm_gem_object *obj);
 static dma_addr_t physaddr(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: obj->dev->dev_private;
 	return (((dma_addr_t)msm_obj->vram_node->start) << PAGE_SHIFT) +
 			priv->vram.paddr;
 }
@@ -51,23 +52,27 @@ static bool use_pages(struct drm_gem_object *obj)
 
 static void sync_for_device(struct msm_gem_object *msm_obj)
 {
+#ifndef CONFIG_QCOM_KGSL_MSM_DRM_SHIM
 	struct device *dev = msm_obj->base.dev->dev;
 
 	dma_map_sgtable(dev, msm_obj->sgt, DMA_BIDIRECTIONAL, 0);
+#endif
 }
 
 static void sync_for_cpu(struct msm_gem_object *msm_obj)
 {
+#ifndef CONFIG_QCOM_KGSL_MSM_DRM_SHIM
 	struct device *dev = msm_obj->base.dev->dev;
 
 	dma_unmap_sgtable(dev, msm_obj->sgt, DMA_BIDIRECTIONAL, 0);
+#endif
 }
 
 /* allocate pages from VRAM carveout, used when no IOMMU: */
 static struct page **get_pages_vram(struct drm_gem_object *obj, int npages)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: obj->dev->dev_private;
 	dma_addr_t paddr;
 	struct page **p;
 	int ret, i;
@@ -137,7 +142,7 @@ static struct page **get_pages(struct drm_gem_object *obj)
 static void put_pages_vram(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: obj->dev->dev_private;
 
 	spin_lock(&priv->vram.lock);
 	drm_mm_remove_node(msm_obj->vram_node);
@@ -638,7 +643,7 @@ int msm_gem_madvise(struct drm_gem_object *obj, unsigned madv)
 
 	mutex_lock(&msm_obj->lock);
 
-	WARN_ON(!mutex_is_locked(&obj->dev->struct_mutex));
+	WARN_ON(!mutex_is_locked(&obj->dev->struct_mutex) && !(msm_kgsl_shim_get_priv() && mutex_is_locked(&msm_kgsl_shim_get_priv()->dev->struct_mutex)));
 
 	if (msm_obj->madv != __MSM_MADV_PURGED)
 		msm_obj->madv = madv;
@@ -655,7 +660,7 @@ void msm_gem_purge(struct drm_gem_object *obj, enum msm_gem_lock subclass)
 	struct drm_device *dev = obj->dev;
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 
-	WARN_ON(!mutex_is_locked(&dev->struct_mutex));
+	WARN_ON(!mutex_is_locked(&dev->struct_mutex) && !(msm_kgsl_shim_get_priv() && mutex_is_locked(&msm_kgsl_shim_get_priv()->dev->struct_mutex)));
 	WARN_ON(!is_purgeable(msm_obj));
 	WARN_ON(obj->import_attach);
 
@@ -745,7 +750,7 @@ int msm_gem_sync_object(struct drm_gem_object *obj,
 void msm_gem_active_get(struct drm_gem_object *obj, struct msm_gpu *gpu)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: obj->dev->dev_private;
 
 	might_sleep();
 	WARN_ON(msm_obj->madv != MSM_MADV_WILLNEED);
@@ -762,7 +767,7 @@ void msm_gem_active_get(struct drm_gem_object *obj, struct msm_gpu *gpu)
 void msm_gem_active_put(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
-	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: obj->dev->dev_private;
 
 	might_sleep();
 
@@ -917,7 +922,7 @@ void msm_gem_free_object(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 	struct drm_device *dev = obj->dev;
-	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: dev->dev_private;
 
 	if (llist_add(&msm_obj->freed, &priv->free_list))
 		queue_work(priv->wq, &priv->free_work);
@@ -929,7 +934,7 @@ static void free_object(struct msm_gem_object *msm_obj)
 	struct drm_device *dev = obj->dev;
 	struct msm_drm_private *priv = dev->dev_private;
 
-	WARN_ON(!mutex_is_locked(&dev->struct_mutex));
+	WARN_ON(!mutex_is_locked(&dev->struct_mutex) && !(msm_kgsl_shim_get_priv() && mutex_is_locked(&msm_kgsl_shim_get_priv()->dev->struct_mutex)));
 
 	/* object should not be on active list: */
 	WARN_ON(is_active(msm_obj));

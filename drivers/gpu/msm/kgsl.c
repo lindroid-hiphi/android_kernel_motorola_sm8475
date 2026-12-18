@@ -1,3 +1,5 @@
+#include <linux/types.h>
+extern bool drm_lindroid_in_container(void);
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2008-2021, The Linux Foundation. All rights reserved.
@@ -35,6 +37,7 @@
 #include "kgsl_mmu.h"
 #include "kgsl_pool.h"
 #include "kgsl_reclaim.h"
+#include <linux/msm_kgsl_shim.h>
 #include "kgsl_sync.h"
 #include "kgsl_sysfs.h"
 #include "kgsl_trace.h"
@@ -5355,9 +5358,442 @@ int __init kgsl_core_init(void)
 	memfree.list = kcalloc(MEMFREE_ENTRIES, sizeof(struct memfree_entry),
 		GFP_KERNEL);
 
+#ifdef CONFIG_QCOM_KGSL_MSM_DRM_SHIM
+	{ extern const struct kgsl_shim_backend_ops kgsl_backend_ops; kgsl_shim_register_backend(&kgsl_backend_ops); }
+#endif
 	return 0;
 
 err:
 	kgsl_core_exit();
 	return result;
 }
+
+#ifdef CONFIG_QCOM_KGSL_MSM_DRM_SHIM
+#include <linux/msm_kgsl_shim.h>
+#include <linux/fdtable.h>
+#include "adreno.h"
+
+void *kgsl_shim_open_priv(void)
+{
+	struct kgsl_device *device = kgsl_get_device(0);
+	struct kgsl_device_private *dev_priv;
+	int ret;
+
+	if (!device)
+		return ERR_PTR(-ENODEV);
+
+	ret = pm_runtime_get_sync(&device->pdev->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(&device->pdev->dev);
+		return ERR_PTR(ret);
+	}
+
+	dev_priv = device->ftbl->device_private_create();
+	if (!dev_priv) {
+		pm_runtime_put(&device->pdev->dev);
+		return ERR_PTR(-ENOMEM);
+	}
+	dev_priv->device = device;
+
+	ret = kgsl_open_device(device);
+	if (ret) {
+		device->ftbl->device_private_destroy(dev_priv);
+		pm_runtime_put(&device->pdev->dev);
+		return ERR_PTR(ret);
+	}
+
+	dev_priv->process_priv = kgsl_process_private_open(device);
+	if (IS_ERR(dev_priv->process_priv)) {
+		ret = PTR_ERR(dev_priv->process_priv);
+		kgsl_close_device(device);
+		device->ftbl->device_private_destroy(dev_priv);
+		pm_runtime_put(&device->pdev->dev);
+		return ERR_PTR(ret);
+	}
+
+	return dev_priv;
+}
+
+
+void kgsl_shim_close_priv(void *priv)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_device *device;
+
+	if (!dev_priv)
+		return;
+	device = dev_priv->device;
+	kgsl_process_private_close(dev_priv, dev_priv->process_priv);
+	kgsl_close_device(device);
+	device->ftbl->device_private_destroy(dev_priv);
+	pm_runtime_put(&device->pdev->dev);
+}
+
+
+void kgsl_shim_get_hwinfo(void *priv, u32 *chipid, u64 *gmem_size, u64 *gmem_base, u64 *alwayson, u64 *max_freq, u32 *faults)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_device *device;
+	struct adreno_device *adreno_dev;
+
+	if (!dev_priv || !dev_priv->device)
+		return;
+	device = dev_priv->device;
+	adreno_dev = ADRENO_DEVICE(device);
+	if (chipid)
+		*chipid = adreno_dev->chipid;
+	if (gmem_size)
+		*gmem_size = adreno_dev->gpucore ? adreno_dev->gpucore->gmem_size : SZ_2M;
+	if (gmem_base)
+		*gmem_base = adreno_dev->uche_gmem_base;
+	if (max_freq)
+		*max_freq = device->pwrctrl.num_pwrlevels ?
+			    device->pwrctrl.pwrlevels[0].gpu_freq : 818000000ULL;
+	if (faults)
+		*faults = device->reset_counter;
+	if (alwayson)
+		*alwayson = ktime_get_ns();
+}
+
+
+int kgsl_shim_drawctxt_create(void *priv, u32 flags, u32 *ctxt_id)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_drawctxt_create req = { .flags = flags };
+	int ret;
+
+	if (!dev_priv || !ctxt_id)
+		return -EINVAL;
+	ret = kgsl_ioctl_drawctxt_create(dev_priv, IOCTL_KGSL_DRAWCTXT_CREATE, &req);
+	if (!ret)
+		*ctxt_id = req.drawctxt_id;
+	return ret;
+}
+
+
+static struct sg_table *kgsl_shim_sgt_map(struct dma_buf_attachment *attach,
+					  enum dma_data_direction dir)
+{
+	struct sg_table *src = attach->dmabuf->priv;
+	struct sg_table *dst = kzalloc(sizeof(*dst), GFP_KERNEL);
+	struct scatterlist *s, *d;
+	int i;
+
+	if (!dst)
+		return ERR_PTR(-ENOMEM);
+	if (sg_alloc_table(dst, src->orig_nents, GFP_KERNEL)) {
+		kfree(dst);
+		return ERR_PTR(-ENOMEM);
+	}
+	d = dst->sgl;
+	for_each_sg(src->sgl, s, src->orig_nents, i) {
+		sg_set_page(d, sg_page(s), s->length, s->offset);
+		d = sg_next(d);
+	}
+	if (dma_map_sgtable(attach->dev, dst, dir, 0)) {
+		sg_free_table(dst);
+		kfree(dst);
+		return ERR_PTR(-ENOMEM);
+	}
+	return dst;
+}
+
+static void kgsl_shim_sgt_unmap(struct dma_buf_attachment *attach,
+				struct sg_table *sgt, enum dma_data_direction dir)
+{
+	dma_unmap_sgtable(attach->dev, sgt, dir, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
+static void kgsl_shim_sgt_release(struct dma_buf *dmabuf)
+{
+}
+
+static const struct dma_buf_ops kgsl_shim_sgt_ops = {
+	.map_dma_buf = kgsl_shim_sgt_map,
+	.unmap_dma_buf = kgsl_shim_sgt_unmap,
+	.release = kgsl_shim_sgt_release,
+};
+
+int kgsl_shim_map_sgt(void *priv, struct sg_table *sgt, size_t len, u64 *gpuaddr)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp);
+	struct dma_buf *dmabuf;
+	struct kgsl_map_user_mem req = {
+		.memtype = KGSL_USER_MEM_TYPE_ION,
+		.len = len,
+	};
+	int fd, ret;
+
+	if (!dev_priv || !sgt || !gpuaddr)
+		return -EINVAL;
+
+	exp.ops = &kgsl_shim_sgt_ops;
+	exp.size = len;
+	exp.flags = O_RDWR | O_CLOEXEC;
+	exp.priv = sgt;
+
+	dmabuf = dma_buf_export(&exp);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	fd = dma_buf_fd(dmabuf, O_CLOEXEC);
+	if (fd < 0) {
+		dma_buf_put(dmabuf);
+		return fd;
+	}
+
+	req.fd = fd;
+	if (len >= 65536)
+		pr_emerg("kgsl_map_sgt: len=%zu orig_nents=%u fd=%d\n", len, sgt->orig_nents, fd);
+	ret = kgsl_ioctl_map_user_mem(dev_priv, IOCTL_KGSL_MAP_USER_MEM, &req);
+	if (len >= 65536)
+		pr_emerg("kgsl_map_sgt: done ret=%d gpuaddr=0x%lx\n", ret, req.gpuaddr);
+	__close_fd(current->files, fd);
+	if (!ret)
+		*gpuaddr = req.gpuaddr;
+	return ret;
+}
+
+
+void kgsl_shim_unmap_gpuaddr(void *priv, u64 gpuaddr)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_sharedmem_free req = { .gpuaddr = gpuaddr };
+
+	if (dev_priv && gpuaddr)
+		kgsl_ioctl_sharedmem_free(dev_priv, IOCTL_KGSL_SHAREDMEM_FREE, &req);
+}
+
+
+int kgsl_shim_submit_ibs(void *priv, u32 ctxt_id, const struct kgsl_shim_ib *ibs, u32 nr_ibs, u32 flags)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_device *device;
+	struct kgsl_context *context;
+	struct kgsl_drawobj *drawobj[1];
+	struct kgsl_drawobj_cmd *cmdobj;
+	u32 i, ts = 0;
+	int ret;
+	bool trace_this;
+
+	if (!dev_priv || !ibs || !nr_ibs)
+		return -EINVAL;
+
+	trace_this = drm_lindroid_in_container();
+	if (trace_this) { pr_emerg("kgsl_shim: submit_ibs enter ctxt=%u nr_ibs=%u\n", ctxt_id, nr_ibs); msleep(200); }
+	device = dev_priv->device;
+	context = kgsl_context_get_owner(dev_priv, ctxt_id);
+	if (!context)
+		return -EINVAL;
+
+	cmdobj = kgsl_drawobj_cmd_create(device, context,
+			KGSL_DRAWOBJ_END_OF_FRAME,
+			CMDOBJ_TYPE);
+	if (IS_ERR(cmdobj)) {
+		kgsl_context_put(context);
+		return PTR_ERR(cmdobj);
+	}
+	drawobj[0] = DRAWOBJ(cmdobj);
+
+	for (i = 0; i < nr_ibs; i++) {
+		ret = kgsl_drawobj_cmd_add_ib_kernel(cmdobj, ibs[i].gpuaddr, ibs[i].size);
+		if (ret) {
+			kgsl_drawobj_destroy(drawobj[0]);
+			kgsl_context_put(context);
+			return ret;
+		}
+	}
+	cmdobj->numibs = nr_ibs;
+
+	kgsl_reclaim_to_pinned_state(dev_priv->process_priv);
+	if (trace_this) {
+		pr_emerg("kgsl_shim: queue_cmds ctxt=%u nr_ibs=%u ib0=0x%llx sz=%llu\n",
+			 ctxt_id, nr_ibs, ibs[0].gpuaddr, ibs[0].size);
+		msleep(200);
+	}
+	ret = device->ftbl->queue_cmds(dev_priv, context, drawobj, 1, &ts);
+	if (ret && ret != -EPROTO) {
+		pr_emerg("kgsl_shim: queue_cmds failed ret=%d\n", ret);
+		msleep(200);
+		kgsl_drawobj_destroy(drawobj[0]);
+		kgsl_context_put(context);
+		return ret;
+	}
+	if (trace_this) {
+		pr_emerg("kgsl_shim: waittimestamp ctxt=%u ts=%u\n", ctxt_id, ts);
+		msleep(200);
+	}
+	if (device->ftbl->waittimestamp)
+		device->ftbl->waittimestamp(device, context, ts, 200);
+	if (trace_this) {
+		pr_emerg("kgsl_shim: submit done ctxt=%u ts=%u\n", ctxt_id, ts);
+		msleep(200);
+	}
+
+	kgsl_context_put(context);
+	return 0;
+}
+
+
+static void kgsl_shim_drawctxt_destroy(void *priv, u32 ctxt_id)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_drawctxt_destroy req = { .drawctxt_id = ctxt_id };
+
+	if (dev_priv && ctxt_id)
+		kgsl_ioctl_drawctxt_destroy(dev_priv, IOCTL_KGSL_DRAWCTXT_DESTROY, &req);
+}
+
+void kgsl_shim_get_va_range(void *priv, u64 *va_start, u64 *va_size)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_pagetable *pt;
+
+	if (!dev_priv || !dev_priv->process_priv || !dev_priv->process_priv->pagetable)
+		return;
+	pt = dev_priv->process_priv->pagetable;
+	if (pt->svm_end > pt->svm_start + SZ_1G) {
+		if (va_start) *va_start = pt->svm_start;
+		if (va_size) *va_size = pt->svm_end - pt->svm_start;
+	} else {
+		if (va_start) *va_start = pt->va_start;
+		if (va_size) *va_size = pt->va_end - pt->va_start;
+	}
+}
+
+int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_gpuaddr)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_process_private *private;
+	struct kgsl_device *device;
+	struct kgsl_mem_entry *entry;
+	struct kgsl_dma_buf_meta *metadata;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp);
+	struct dma_buf *dmabuf;
+	struct dma_buf_attachment *attach;
+	struct sg_table *mapped_sgt;
+	int ret, id;
+
+	if (!dev_priv || !sgt || !req_gpuaddr)
+		return -EINVAL;
+
+	private = dev_priv->process_priv;
+	device = dev_priv->device;
+	len = PAGE_ALIGN(len);
+
+	exp.ops = &kgsl_shim_sgt_ops;
+	exp.size = len;
+	exp.flags = O_RDWR | O_CLOEXEC;
+	exp.priv = sgt;
+	dmabuf = dma_buf_export(&exp);
+	if (IS_ERR(dmabuf))
+		return PTR_ERR(dmabuf);
+
+	entry = kgsl_mem_entry_create();
+	if (!entry) {
+		dma_buf_put(dmabuf);
+		return -ENOMEM;
+	}
+
+	kgsl_memdesc_init(device, &entry->memdesc,
+		KGSL_MEMFLAGS_USE_CPU_MAP |
+		FIELD_PREP(KGSL_CACHEMODE_MASK, KGSL_CACHEMODE_WRITEBACK));
+
+	metadata = kzalloc(sizeof(*metadata), GFP_KERNEL);
+	if (!metadata) {
+		dma_buf_put(dmabuf);
+		kfree(entry);
+		return -ENOMEM;
+	}
+
+	attach = dma_buf_attach(dmabuf, device->dev);
+	if (IS_ERR(attach)) {
+		ret = PTR_ERR(attach);
+		kfree(metadata);
+		dma_buf_put(dmabuf);
+		kfree(entry);
+		return ret;
+	}
+
+	mapped_sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR_OR_NULL(mapped_sgt)) {
+		ret = mapped_sgt ? PTR_ERR(mapped_sgt) : -ENOMEM;
+		dma_buf_detach(dmabuf, attach);
+		kfree(metadata);
+		dma_buf_put(dmabuf);
+		kfree(entry);
+		return ret;
+	}
+
+	metadata->dmabuf = dmabuf;
+	metadata->attach = attach;
+	metadata->entry = entry;
+	metadata->table = mapped_sgt;
+	entry->priv_data = metadata;
+	entry->memdesc.pagetable = private->pagetable;
+	entry->memdesc.size = len;
+	entry->memdesc.sgt = mapped_sgt;
+	entry->memdesc.ops = &kgsl_dmabuf_ops;
+	entry->memdesc.flags |= (uint64_t)KGSL_MEMFLAGS_USERMEM_ION;
+	add_dmabuf_list(metadata);
+
+	if (!kgsl_process_private_get(private)) {
+		kgsl_sharedmem_free(&entry->memdesc);
+		kfree(entry);
+		return -EBADF;
+	}
+	entry->priv = private;
+
+	ret = kgsl_mmu_set_svm_region(private->pagetable, req_gpuaddr, len);
+	if (ret) {
+		kgsl_process_private_put(private);
+		kgsl_sharedmem_free(&entry->memdesc);
+		kfree(entry);
+		return ret;
+	}
+
+	entry->memdesc.gpuaddr = req_gpuaddr;
+	ret = kgsl_mmu_map(private->pagetable, &entry->memdesc);
+	if (ret) {
+		kgsl_mmu_put_gpuaddr(private->pagetable, &entry->memdesc);
+		kgsl_process_private_put(private);
+		kgsl_sharedmem_free(&entry->memdesc);
+		kfree(entry);
+		return ret;
+	}
+
+	idr_preload(GFP_KERNEL);
+	spin_lock(&private->mem_lock);
+	id = idr_alloc(&private->mem_idr, NULL, 1, 0, GFP_NOWAIT);
+	spin_unlock(&private->mem_lock);
+	idr_preload_end();
+	if (id < 0) {
+		kgsl_mmu_put_gpuaddr(private->pagetable, &entry->memdesc);
+		kgsl_process_private_put(private);
+		kgsl_sharedmem_free(&entry->memdesc);
+		kfree(entry);
+		return id;
+	}
+	entry->id = id;
+	kgsl_memfree_purge(private->pagetable, req_gpuaddr, len);
+	kgsl_mem_entry_commit_process(entry);
+	kgsl_mem_entry_put(entry);
+	return 0;
+}
+
+const struct kgsl_shim_backend_ops kgsl_backend_ops = {
+	.open_priv = kgsl_shim_open_priv,
+	.close_priv = kgsl_shim_close_priv,
+	.get_hwinfo = kgsl_shim_get_hwinfo,
+	.drawctxt_create = kgsl_shim_drawctxt_create,
+	.drawctxt_destroy = kgsl_shim_drawctxt_destroy,
+	.map_sgt = kgsl_shim_map_sgt,
+	.map_sgt_at = kgsl_shim_map_sgt_at,
+	.get_va_range = kgsl_shim_get_va_range,
+	.unmap_gpuaddr = kgsl_shim_unmap_gpuaddr,
+	.submit_ibs = kgsl_shim_submit_ibs,
+};
+#endif /* CONFIG_QCOM_KGSL_MSM_DRM_SHIM */

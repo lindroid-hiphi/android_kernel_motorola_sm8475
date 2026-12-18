@@ -1,3 +1,5 @@
+#include <linux/types.h>
+extern bool drm_lindroid_in_container(void);
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (C) 2013 Red Hat
@@ -5,6 +7,8 @@
  */
 
 #include <linux/file.h>
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/sync_file.h>
 #include <linux/uaccess.h>
 
@@ -389,7 +393,7 @@ static void submit_cleanup(struct msm_gem_submit *submit)
 		struct msm_gem_object *msm_obj = submit->bos[i].obj;
 		submit_unlock_unpin_bo(submit, i, false);
 		list_del_init(&msm_obj->submit_entry);
-		drm_gem_object_put_locked(&msm_obj->base);
+		drm_gem_object_put(&msm_obj->base);
 	}
 }
 
@@ -589,6 +593,11 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 	bool has_ww_ticket = false;
 	unsigned i;
 	int ret, submitid;
+	if (drm_lindroid_in_container()) {
+		pr_emerg("msm_shim: gem_submit nr_bos=%u nr_cmds=%u flags=0x%x\n",
+			 args->nr_bos, args->nr_cmds, args->flags);
+		msleep(200);
+	}
 	if (!gpu)
 		return -ENXIO;
 
@@ -782,7 +791,15 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 		}
 	}
 
+	if (drm_lindroid_in_container()) {
+		pr_emerg("msm_shim: BEFORE msm_gpu_submit nr_bos=%u nr_cmds=%u\n", submit->nr_bos, submit->nr_cmds);
+		msleep(200);
+	}
 	msm_gpu_submit(gpu, submit);
+	if (drm_lindroid_in_container()) {
+		pr_emerg("msm_shim: AFTER msm_gpu_submit\n");
+		msleep(200);
+	}
 
 	args->fence = submit->fence->seqno;
 
@@ -797,6 +814,7 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 
 
 out:
+	if (ret) { pr_emerg("msm_shim: gem_submit err=%d\n", ret); msleep(200); }
 	submit_cleanup(submit);
 	if (has_ww_ticket)
 		ww_acquire_fini(&submit->ticket);

@@ -45,6 +45,10 @@
 #include "drm_internal.h"
 #include "drm_legacy.h"
 
+extern bool drm_lindroid_is_msm_card0(struct drm_device *dev);
+extern bool drm_lindroid_container_owns_card0(struct drm_device *dev);
+extern bool drm_lindroid_in_container(void);
+
 /**
  * DOC: getunique and setversion story
  *
@@ -250,10 +254,12 @@ static int drm_getcap(struct drm_device *dev, void *data, struct drm_file *file_
 		req->value |= dev->driver->prime_handle_to_fd ? DRM_PRIME_CAP_EXPORT : 0;
 		return 0;
 	case DRM_CAP_SYNCOBJ:
-		req->value = drm_core_check_feature(dev, DRIVER_SYNCOBJ);
+		req->value = drm_core_check_feature(dev, DRIVER_SYNCOBJ) ||
+			     (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container());
 		return 0;
 	case DRM_CAP_SYNCOBJ_TIMELINE:
-		req->value = drm_core_check_feature(dev, DRIVER_SYNCOBJ_TIMELINE);
+		req->value = drm_core_check_feature(dev, DRIVER_SYNCOBJ_TIMELINE) ||
+			     (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container());
 		return 0;
 	}
 
@@ -512,13 +518,21 @@ int drm_version(struct drm_device *dev, void *data,
 		       struct drm_file *file_priv)
 {
 	struct drm_version *version = data;
+	const char *drv_name = dev->driver->name;
 	int err;
 
-	version->version_major = dev->driver->major;
-	version->version_minor = dev->driver->minor;
-	version->version_patchlevel = dev->driver->patchlevel;
+	if (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container()) {
+		version->version_major = 1;
+		version->version_minor = 6;
+		version->version_patchlevel = 0;
+		drv_name = "msm";
+	} else {
+		version->version_major = dev->driver->major;
+		version->version_minor = dev->driver->minor;
+		version->version_patchlevel = dev->driver->patchlevel;
+	}
 	err = drm_copy_field(version->name, &version->name_len,
-			dev->driver->name);
+			drv_name);
 	if (!err)
 		err = drm_copy_field(version->date, &version->date_len,
 				dev->driver->date);
@@ -541,6 +555,10 @@ int drm_version(struct drm_device *dev, void *data,
  * Returns:
  * Zero if allowed, -EACCES otherwise.
  */
+extern bool drm_lindroid_is_msm_card0(struct drm_device *dev);
+extern bool drm_lindroid_container_owns_card0(struct drm_device *dev);
+extern bool drm_lindroid_in_container(void);
+
 int drm_ioctl_permit(u32 flags, struct drm_file *file_priv)
 {
 	/* ROOT_ONLY is only for CAP_SYS_ADMIN */
@@ -554,8 +572,12 @@ int drm_ioctl_permit(u32 flags, struct drm_file *file_priv)
 
 	/* MASTER is only for master or control clients */
 	if (unlikely((flags & DRM_MASTER) &&
-		     !drm_is_current_master(file_priv)))
+		     !drm_is_current_master(file_priv))) {
+		if (drm_lindroid_container_owns_card0(file_priv->minor->dev) &&
+		    !drm_lindroid_in_container())
+			return 0;
 		return -EACCES;
+	}
 
 	/* Render clients must be explicitly allowed */
 	if (unlikely(!(flags & DRM_RENDER_ALLOW) &&
@@ -893,6 +915,24 @@ long drm_ioctl(struct file *filp,
 
 	if (ksize > in_size)
 		memset(kdata + in_size, 0, ksize - in_size);
+
+	if (drm_lindroid_container_owns_card0(dev) && !drm_lindroid_in_container() &&
+	    !is_driver_ioctl) {
+		unsigned int raw_nr = DRM_IOCTL_NR(cmd);
+		if (raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_SETPROPERTY) ||
+		    raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_SETCRTC) ||
+		    raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_PAGE_FLIP) ||
+		    raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_CURSOR) ||
+		    raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_CURSOR2) ||
+		    raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_DIRTYFB)) {
+			{
+				static bool leg_logged;
+				if (!leg_logged) { leg_logged = true; pr_emerg("drm_ioctl: host legacy ioctl 0x%x diverted to noop\n", raw_nr); }
+			}
+			retcode = 0;
+			goto err_i1;
+		}
+	}
 
 	retcode = drm_ioctl_kernel(filp, func, kdata, ioctl->flags);
 	if (copy_to_user((void __user *)arg, kdata, out_size) != 0)

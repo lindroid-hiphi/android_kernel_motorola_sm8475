@@ -145,3 +145,23 @@ msm-$(CONFIG_DRM_MSM_DSI_7NM_PHY) += dsi/pll/dsi_pll_7nm.o
 endif
 
 obj-$(CONFIG_DRM_MSM)	+= msm.o
+
+msm-kgsl-shim-y := \
+	msm_drv.o \
+	msm_fence.o \
+	msm_gem.o \
+	msm_gem_prime.o \
+	msm_gem_shrinker.o \
+	msm_gem_submit.o \
+	msm_gem_vma.o \
+	msm_gpu.o \
+	msm_iommu.o \
+	msm_gpummu.o \
+	msm_ringbuffer.o \
+	msm_submitqueue.o \
+	msm_gpu_tracepoints.o \
+	msm_perf.o \
+	msm_rd.o \
+	adreno/adreno_kgsl_gpu.o \
+
+obj-$(CONFIG_QCOM_KGSL_MSM_DRM_SHIM) += $(msm-kgsl-shim-y) msm_kgsl_shim_entry.o

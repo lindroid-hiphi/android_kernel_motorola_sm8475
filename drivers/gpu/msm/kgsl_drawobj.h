@@ -247,6 +247,7 @@ struct kgsl_cmd_syncpoint;
 struct kgsl_drawobj_cmd *kgsl_drawobj_cmd_create(struct kgsl_device *device,
 		struct kgsl_context *context, unsigned int flags,
 		unsigned int type);
+int kgsl_drawobj_cmd_add_ib_kernel(struct kgsl_drawobj_cmd *cmdobj, u64 gpuaddr, u64 size);
 int kgsl_drawobj_cmd_add_ibdesc(struct kgsl_device *device,
 		struct kgsl_drawobj_cmd *cmdobj, struct kgsl_ibdesc *ibdesc);
 int kgsl_drawobj_cmd_add_ibdesc_list(struct kgsl_device *device,

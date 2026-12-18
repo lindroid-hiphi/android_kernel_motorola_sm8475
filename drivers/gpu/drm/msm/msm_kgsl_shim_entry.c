@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#include <linux/module.h>
+#include <linux/msm_kgsl_shim.h>
+#include <linux/platform_device.h>
+#include <linux/slab.h>
+#include <drm/drm_drv.h>
+#include <drm/drm_file.h>
+#include <drm/drm_prime.h>
+
+#include "msm_drv.h"
+#include "msm_gem.h"
+#include "msm_gpu.h"
+
+extern struct msm_gpu *adreno_kgsl_gpu_create(struct drm_device *drm,
+					      struct platform_device *pdev);
+extern u64 kgsl_shim_lookup_gpuaddr(struct msm_gpu *gpu, u64 iova);
+extern u64 kgsl_shim_aspace_gpuaddr(struct msm_mmu *mmu, u64 iova);
+extern void *kgsl_shim_mmu_get_priv(struct msm_mmu *mmu);
+extern int kgsl_shim_map_fixed_iova(struct msm_mmu *mmu, struct sg_table *sgt, size_t len, u64 req_gpuaddr);
+extern struct msm_gem_address_space *kgsl_shim_create_ctx_aspace(struct msm_gpu *gpu, void *ctx_priv);
+extern u32 adreno_kgsl_create_file_ctxt(struct msm_gpu *gpu, void *ctx_priv);
+extern void adreno_kgsl_destroy_file_ctxt(struct msm_gpu *gpu, void *ctx_priv, u32 ctxt_id);
+
+struct shim_ext_bo_map {
+	struct list_head node;
+	struct dma_buf *dmabuf;
+	u64 gpuaddr;
+};
+
+struct shim_ctx_wrap {
+	struct msm_file_private fpriv;
+	void *kgsl_priv;
+	struct mutex ext_lock;
+	struct list_head ext_maps;
+};
+
+static DEFINE_MUTEX(shim_init_lock);
+static struct msm_drm_private *shim_priv;
+static struct drm_device *shim_dev;
+static struct drm_device *real_dev;
+static struct platform_device *shim_pdev;
+
+struct msm_drm_private *msm_kgsl_shim_get_priv(void)
+{
+	return shim_priv;
+}
+
+static void shim_gem_free_work(struct work_struct *work)
+{
+	msm_gem_free_work(work);
+}
+
+static struct msm_drm_private *ensure_shim_priv(struct drm_device *dev)
+{
+	if (likely(shim_priv))
+		return shim_priv;
+
+	mutex_lock(&shim_init_lock);
+	if (!shim_priv) {
+		struct msm_drm_private *p = kzalloc(sizeof(*p), GFP_KERNEL);
+		struct drm_device *sdev = kzalloc(sizeof(*sdev), GFP_KERNEL);
+
+		if (p && sdev) {
+			real_dev = dev;
+			*sdev = *dev;
+			mutex_init(&sdev->struct_mutex);
+			spin_lock_init(&sdev->event_lock);
+			INIT_LIST_HEAD(&sdev->filelist);
+			INIT_LIST_HEAD(&sdev->filelist_internal);
+			sdev->dev_private = p;
+			shim_dev = sdev;
+
+			p->dev = sdev;
+			p->wq = alloc_ordered_workqueue("msm-kgsl-shim", 0);
+			INIT_WORK(&p->free_work, shim_gem_free_work);
+			init_llist_head(&p->free_list);
+			INIT_LIST_HEAD(&p->inactive_list);
+			mutex_init(&p->mm_lock);
+
+			shim_pdev = platform_device_register_simple("msm-kgsl-shim", -1, NULL, 0);
+			if (!IS_ERR_OR_NULL(shim_pdev)) {
+				struct msm_gpu *gpu = adreno_kgsl_gpu_create(sdev, shim_pdev);
+
+				if (!IS_ERR_OR_NULL(gpu))
+					p->gpu = gpu;
+			}
+			shim_priv = p;
+		} else {
+			kfree(p);
+			kfree(sdev);
+		}
+	}
+	mutex_unlock(&shim_init_lock);
+	return shim_priv;
+}
+
+static int shim_open(struct drm_device *dev, struct drm_file *file, void **ctx_out)
+{
+	struct msm_drm_private *p = ensure_shim_priv(dev);
+	const struct kgsl_shim_backend_ops *be = kgsl_shim_get_backend();
+	struct shim_ctx_wrap *wrap;
+	struct msm_file_private *ctx;
+	void *cpriv = NULL;
+
+	if (!p || !p->gpu || !shim_dev)
+		return -ENODEV;
+
+	wrap = kzalloc(sizeof(*wrap), GFP_KERNEL);
+	if (!wrap)
+		return -ENOMEM;
+
+	if (be && be->open_priv) {
+		cpriv = be->open_priv();
+		if (IS_ERR(cpriv)) {
+			kfree(wrap);
+			return PTR_ERR(cpriv);
+		}
+	}
+	wrap->kgsl_priv = cpriv;
+	mutex_init(&wrap->ext_lock);
+	INIT_LIST_HEAD(&wrap->ext_maps);
+
+	ctx = &wrap->fpriv;
+	kref_init(&ctx->ref);
+	msm_submitqueue_init(shim_dev, ctx);
+	ctx->aspace = cpriv ? kgsl_shim_create_ctx_aspace(p->gpu, cpriv) : NULL;
+	if (!ctx->aspace)
+		ctx->aspace = msm_gpu_create_private_address_space(p->gpu, current);
+	ctx->seqno = adreno_kgsl_create_file_ctxt(p->gpu, cpriv);
+
+	pr_emerg("shim: open pid=%d wrap=%p cpriv=%p aspace=%p ctxt=%u\n", current->pid, wrap, cpriv, ctx->aspace, ctx->seqno);
+	*ctx_out = wrap;
+	return 0;
+}
+
+static void shim_postclose(struct drm_device *dev, struct drm_file *file, void *ctx_ptr)
+{
+	struct shim_ctx_wrap *wrap = ctx_ptr;
+	const struct kgsl_shim_backend_ops *be = kgsl_shim_get_backend();
+	struct shim_ext_bo_map *em, *tmp;
+	struct msm_file_private *ctx;
+
+	if (!wrap || !shim_priv)
+		return;
+	pr_emerg("shim: postclose pid=%d wrap=%p cpriv=%p\n", current->pid, wrap, wrap->kgsl_priv);
+
+	ctx = &wrap->fpriv;
+	mutex_lock(&wrap->ext_lock);
+	list_for_each_entry_safe(em, tmp, &wrap->ext_maps, node) {
+		if (wrap->kgsl_priv && be && be->unmap_gpuaddr && em->gpuaddr)
+			be->unmap_gpuaddr(wrap->kgsl_priv, em->gpuaddr);
+		dma_buf_put(em->dmabuf);
+		list_del(&em->node);
+		kfree(em);
+	}
+	mutex_unlock(&wrap->ext_lock);
+
+	if (ctx->seqno)
+		adreno_kgsl_destroy_file_ctxt(shim_priv->gpu, wrap->kgsl_priv, ctx->seqno);
+	msm_submitqueue_close(ctx);
+	if (ctx->aspace) {
+		msm_gem_address_space_put(ctx->aspace);
+		ctx->aspace = NULL;
+	} else if (wrap->kgsl_priv && be && be->close_priv) {
+		be->close_priv(wrap->kgsl_priv);
+	}
+	kfree(wrap);
+}
+
+static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_ptr,
+		       unsigned int nr, void *data)
+{
+	struct msm_drm_private *p = ensure_shim_priv(dev);
+	void *saved_fpriv;
+	long ret = -EINVAL;
+
+	if (!p || !ctx_ptr || !shim_dev)
+		return -ENODEV;
+
+	saved_fpriv = file->driver_priv;
+	file->driver_priv = ctx_ptr;
+
+	switch (nr) {
+	case DRM_MSM_GET_PARAM: {
+		struct drm_msm_param *args = data;
+		ret = (args->pipe == MSM_PIPE_3D0 && p->gpu) ?
+		      p->gpu->funcs->get_param(p->gpu, args->param, &args->value) : -EINVAL;
+		break;
+	}
+	case DRM_MSM_GEM_NEW: {
+		struct drm_msm_gem_new *args = data;
+		ret = (args->flags & ~MSM_BO_FLAGS) ? -EINVAL :
+		      msm_gem_new_handle(shim_dev, file, args->size, args->flags, &args->handle, NULL);
+		if (!ret) {
+			struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+			if (obj) {
+				obj->dev = dev;
+				drm_gem_object_put(obj);
+			}
+		}
+		break;
+	}
+	case DRM_MSM_GEM_INFO: {
+		struct drm_msm_gem_info *args = data;
+		struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+		struct msm_file_private *ctx = ctx_ptr;
+		struct msm_gem_object *msm_obj;
+
+		if (!obj) {
+			ret = -ENOENT;
+			break;
+		}
+		msm_obj = to_msm_bo(obj);
+		switch (args->info) {
+		case MSM_INFO_GET_OFFSET:
+			args->value = msm_gem_mmap_offset(obj);
+			ret = 0;
+			break;
+		case MSM_INFO_GET_IOVA: {
+			u64 gaddr = 0;
+
+			ret = msm_gem_get_iova(obj, ctx->aspace, &args->value);
+			if (!ret) {
+				gaddr = kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value);
+				if (!gaddr) {
+					ret = msm_gem_get_and_pin_iova(obj, ctx->aspace, &args->value);
+					if (!ret)
+						gaddr = kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value);
+				}
+				if (gaddr)
+					args->value = gaddr;
+			}
+			break;
+		}
+		case MSM_INFO_SET_IOVA: {
+			struct sg_table *sgt = NULL;
+			bool owned_sgt = false;
+			if (!args->value || !ctx->aspace || !ctx->aspace->mmu) {
+				ret = -EINVAL;
+				break;
+			}
+			if (kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value) == args->value) {
+				ret = 0;
+				break;
+			}
+			mutex_lock(&msm_obj->lock);
+			if (msm_obj->sgt && obj->import_attach) {
+				sgt = msm_obj->sgt;
+			} else {
+				struct page **pages = msm_gem_get_pages(obj);
+				sgt = IS_ERR(pages) ? ERR_CAST(pages) : msm_gem_prime_get_sg_table(obj);
+				owned_sgt = !IS_ERR(sgt);
+			}
+			mutex_unlock(&msm_obj->lock);
+			if (IS_ERR(sgt)) {
+				ret = PTR_ERR(sgt);
+				break;
+			}
+			ret = kgsl_shim_map_fixed_iova(ctx->aspace->mmu, sgt, obj->size, args->value);
+			if (!ret) {
+				u64 tmp_iova = 0;
+				struct msm_gem_vma *vma;
+				msm_gem_get_iova(obj, ctx->aspace, &tmp_iova);
+				mutex_lock(&msm_obj->lock);
+				list_for_each_entry(vma, &msm_obj->vmas, list) {
+					if (vma->aspace == ctx->aspace) {
+						vma->iova = args->value;
+						vma->inuse = 1;
+						vma->mapped = true;
+						break;
+					}
+				}
+				mutex_unlock(&msm_obj->lock);
+			}
+			if (owned_sgt) {
+				sg_free_table(sgt);
+				kfree(sgt);
+			}
+			break;
+		}
+		case MSM_INFO_SET_NAME:
+			if (args->value && args->len && args->len < 64) {
+				char *name = memdup_user_nul(u64_to_user_ptr(args->value), args->len);
+				if (IS_ERR(name)) {
+					ret = PTR_ERR(name);
+				} else {
+					msm_gem_object_set_name(obj, "%s", name);
+					kfree(name);
+					ret = 0;
+				}
+			} else {
+				ret = 0;
+			}
+			break;
+		case MSM_INFO_GET_NAME:
+			if (!args->value) {
+				args->len = strlen(msm_obj->name);
+				ret = 0;
+			} else {
+				size_t len = min_t(size_t, args->len, strlen(msm_obj->name));
+				ret = copy_to_user(u64_to_user_ptr(args->value), msm_obj->name, len) ? -EFAULT : 0;
+				args->len = len;
+			}
+			break;
+		case 0x06: /* MSM_INFO_SET_METADATA */
+		case 0x07: /* MSM_INFO_GET_METADATA */
+			ret = 0;
+			break;
+		default:
+			ret = -EINVAL;
+			break;
+		}
+		drm_gem_object_put(obj);
+		break;
+	}
+	case DRM_MSM_GEM_CPU_PREP: {
+		struct drm_msm_gem_cpu_prep *args = data;
+		struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+		ktime_t t = ktime_set(args->timeout.tv_sec, args->timeout.tv_nsec);
+
+		ret = obj ? msm_gem_cpu_prep(obj, args->op, &t) : -ENOENT;
+		if (obj)
+			drm_gem_object_put(obj);
+		break;
+	}
+	case DRM_MSM_GEM_CPU_FINI: {
+		struct drm_msm_gem_cpu_fini *args = data;
+		struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+
+		ret = obj ? msm_gem_cpu_fini(obj) : -ENOENT;
+		if (obj)
+			drm_gem_object_put(obj);
+		break;
+	}
+	case DRM_MSM_GEM_SUBMIT:
+		ret = msm_ioctl_gem_submit(shim_dev, data, file);
+		break;
+	case DRM_MSM_WAIT_FENCE: {
+		struct drm_msm_wait_fence *args = data;
+		ktime_t t = ktime_set(args->timeout.tv_sec, args->timeout.tv_nsec);
+		struct msm_gpu_submitqueue *q = msm_submitqueue_get(ctx_ptr, args->queueid);
+
+		ret = q ? msm_wait_fence(p->gpu->rb[q->prio]->fctx, args->fence, &t, true) : -ENOENT;
+		if (q)
+			msm_submitqueue_put(q);
+		break;
+	}
+	case DRM_MSM_GEM_MADVISE: {
+		struct drm_msm_gem_madvise *args = data;
+		struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
+
+		if (obj) {
+			struct drm_device *orig_dev = obj->dev;
+			mutex_lock(&shim_dev->struct_mutex);
+			obj->dev = shim_dev;
+			ret = msm_gem_madvise(obj, args->madv);
+			obj->dev = orig_dev;
+			mutex_unlock(&shim_dev->struct_mutex);
+			if (ret >= 0) {
+				args->retained = ret;
+				ret = 0;
+			}
+			drm_gem_object_put(obj);
+		} else {
+			ret = -ENOENT;
+		}
+		break;
+	}
+	case DRM_MSM_SUBMITQUEUE_NEW: {
+		struct drm_msm_submitqueue *args = data;
+		ret = msm_submitqueue_create(shim_dev, ctx_ptr, args->prio, args->flags, &args->id);
+		break;
+	}
+	case DRM_MSM_SUBMITQUEUE_CLOSE:
+		ret = msm_submitqueue_remove(ctx_ptr, *(u32 *)data);
+		break;
+	case DRM_MSM_SUBMITQUEUE_QUERY:
+		ret = msm_submitqueue_query(shim_dev, ctx_ptr, data);
+		break;
+	default:
+		ret = -EINVAL;
+		break;
+	}
+
+	file->driver_priv = saved_fpriv;
+	return ret;
+}
+
+static void shim_gem_free(struct drm_gem_object *obj)
+{
+	{
+		static bool sgf_logged;
+		if (!sgf_logged) { sgf_logged = true; pr_emerg("shim_entry: first gem_free obj=%p size=%zu\n", obj, obj ? obj->size : 0); }
+	}
+	if (shim_priv && shim_dev) {
+		struct msm_gem_object *mobj = to_msm_bo(obj);
+		obj->dev = shim_dev;
+		while (!list_empty(&mobj->vmas)) {
+			struct msm_gem_vma *vma = list_first_entry(&mobj->vmas, struct msm_gem_vma, list);
+			struct msm_gem_address_space *aspace = vma->aspace;
+			msm_gem_unpin_iova(obj, aspace);
+			if (!list_empty(&mobj->vmas) &&
+			    list_first_entry(&mobj->vmas, struct msm_gem_vma, list) == vma)
+				break;
+		}
+		msm_gem_free_object(obj);
+		return;
+	}
+	msm_gem_free_object(obj);
+}
+
+static struct drm_gem_object *shim_prime_import(struct drm_device *dev,
+		struct dma_buf *dma_buf)
+{
+	struct dma_buf_attachment *attach;
+	struct sg_table *sgt;
+	struct drm_gem_object *obj;
+
+	{
+		static bool spi_logged;
+		if (!spi_logged) { spi_logged = true; pr_emerg("shim_entry: first prime_import size=%zu\n", dma_buf ? dma_buf->size : 0); }
+	}
+	ensure_shim_priv(dev);
+	if (!shim_dev || !shim_pdev)
+		return ERR_PTR(-ENODEV);
+
+	if (dma_buf->ops && dma_buf->ops->release == drm_gem_dmabuf_release) {
+		obj = dma_buf->priv;
+		if (obj && obj->dev == dev) {
+			drm_gem_object_get(obj);
+			return obj;
+		}
+	}
+
+	dma_coerce_mask_and_coherent(&shim_pdev->dev, ~0ULL);
+	attach = dma_buf_attach(dma_buf, &shim_pdev->dev);
+	if (IS_ERR(attach))
+		return ERR_CAST(attach);
+
+	get_dma_buf(dma_buf);
+	sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(sgt)) {
+		dma_buf_detach(dma_buf, attach);
+		dma_buf_put(dma_buf);
+		return ERR_CAST(sgt);
+	}
+
+	obj = msm_gem_prime_import_sg_table(shim_dev, attach, sgt);
+	if (IS_ERR(obj)) {
+		dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
+		dma_buf_detach(dma_buf, attach);
+		dma_buf_put(dma_buf);
+		return obj;
+	}
+	obj->dev = dev;
+	return obj;
+}
+
+static struct drm_gem_object *shim_prime_import_sg_table(struct drm_device *dev,
+		struct dma_buf_attachment *attach, struct sg_table *sgt)
+{
+	struct drm_gem_object *obj;
+
+	ensure_shim_priv(dev);
+	obj = msm_gem_prime_import_sg_table(shim_dev ? shim_dev : dev, attach, sgt);
+	if (!IS_ERR_OR_NULL(obj))
+		obj->dev = dev;
+	return obj;
+}
+
+static const struct vm_operations_struct shim_vm_ops = {
+	.fault = msm_gem_fault,
+	.open = drm_gem_vm_open,
+	.close = drm_gem_vm_close,
+};
+
+static int shim_mmap_op(struct file *filp, struct vm_area_struct *vma)
+{
+	int ret = msm_gem_mmap(filp, vma);
+	if (!ret)
+		vma->vm_ops = &shim_vm_ops;
+	return ret;
+}
+
+static int shim_prime_mmap_op(struct drm_gem_object *obj, struct vm_area_struct *vma)
+{
+	int ret = msm_gem_prime_mmap(obj, vma);
+	if (!ret)
+		vma->vm_ops = &shim_vm_ops;
+	return ret;
+}
+
+static const struct msm_kgsl_shim_ops kgsl_shim_ops = {
+	.open = shim_open,
+	.postclose = shim_postclose,
+	.ioctl = shim_ioctl,
+	.mmap = shim_mmap_op,
+	.gem_free = shim_gem_free,
+	.prime_export = drm_gem_prime_export,
+	.prime_import = shim_prime_import,
+	.prime_import_sg_table = shim_prime_import_sg_table,
+	.prime_get_sg_table = msm_gem_prime_get_sg_table,
+	.prime_vmap = msm_gem_prime_vmap,
+	.prime_vunmap = msm_gem_prime_vunmap,
+	.prime_mmap = shim_prime_mmap_op,
+};
+
+const struct msm_kgsl_shim_ops *msm_kgsl_shim_get_ops(void)
+{
+	return &kgsl_shim_ops;
+}
+EXPORT_SYMBOL(msm_kgsl_shim_get_ops);

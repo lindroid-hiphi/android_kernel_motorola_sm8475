@@ -29,8 +29,11 @@
  */
 
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 
 #include <drm/drm_auth.h>
+#include <drm/drm_crtc.h>
+#include <drm/drm_atomic.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_lease.h>
@@ -61,11 +64,175 @@
  * trusted clients.
  */
 
+static int lindroid_card0_master;
+static struct drm_master *saved_card0_master;
+static struct drm_device *saved_card0_dev;
+static struct drm_device *lindroid_card0_dev;
+static void (*lindroid_handoff_cb)(struct drm_device *dev);
+static bool lindroid_kwin_active;
+
+void drm_lindroid_mark_kwin_active(void)
+{
+	lindroid_kwin_active = true;
+}
+EXPORT_SYMBOL(drm_lindroid_mark_kwin_active);
+
+void drm_lindroid_trigger_handoff_reset(struct drm_device *dev)
+{
+	if (!lindroid_kwin_active && lindroid_handoff_cb && dev)
+		lindroid_handoff_cb(dev);
+}
+
+void drm_lindroid_register_handoff_cb(struct drm_device *dev,
+				      void (*cb)(struct drm_device *dev))
+{
+	lindroid_card0_dev = dev;
+	lindroid_handoff_cb = cb;
+}
+EXPORT_SYMBOL(drm_lindroid_register_handoff_cb);
+
+static void drm_lindroid_restore_saved_master(struct drm_device *dev)
+{
+	if (dev && dev == saved_card0_dev && saved_card0_master && !dev->master) {
+		dev->master = saved_card0_master;
+		saved_card0_master = NULL;
+		pr_emerg("drm_auth: restore_saved_master restored dev->master=%p\n", dev->master);
+	}
+}
+
+static DECLARE_WAIT_QUEUE_HEAD(lindroid_handoff_wq);
+static atomic_t lindroid_handoff_draining = ATOMIC_INIT(0);
+
+bool drm_lindroid_is_msm_card0(struct drm_device *dev);
+void drm_lindroid_wait_handoff_ready(struct drm_device *dev)
+{
+	if (drm_lindroid_is_msm_card0(dev))
+		wait_event_interruptible(lindroid_handoff_wq, !atomic_read(&lindroid_handoff_draining));
+}
+EXPORT_SYMBOL(drm_lindroid_wait_handoff_ready);
+
+static void (*lindroid_drain_threads_cb)(struct drm_device *dev);
+
+void drm_lindroid_register_drain_cb(void (*cb)(struct drm_device *dev))
+{
+	lindroid_drain_threads_cb = cb;
+}
+EXPORT_SYMBOL(drm_lindroid_register_drain_cb);
+
+static void drm_lindroid_drain_card0_commits(struct drm_device *dev)
+{
+	struct drm_crtc *crtc;
+	if (!dev)
+		return;
+	drm_for_each_crtc(crtc, dev) {
+		struct drm_crtc_commit *commit = NULL;
+		spin_lock(&crtc->commit_lock);
+		if (!list_empty(&crtc->commit_list)) {
+			commit = list_last_entry(&crtc->commit_list, struct drm_crtc_commit, commit_entry);
+			drm_crtc_commit_get(commit);
+		}
+		spin_unlock(&crtc->commit_lock);
+		if (commit) {
+			wait_for_completion_timeout(&commit->hw_done, HZ);
+			wait_for_completion_timeout(&commit->flip_done, HZ);
+			drm_crtc_commit_put(commit);
+		}
+	}
+	if (lindroid_drain_threads_cb)
+		lindroid_drain_threads_cb(dev);
+}
+
+static int lindroid_card0_master_set(const char *val, const struct kernel_param *kp)
+{
+	int prev = lindroid_card0_master;
+	int next = 0;
+	int ret;
+
+	ret = kstrtoint(val, 0, &next);
+	if (ret)
+		return ret;
+
+	atomic_set(&lindroid_handoff_draining, 1);
+	pr_emerg("drm_auth: master_set prev=%d next=%d dev=%p\n", prev, next, lindroid_card0_dev);
+
+	if (prev == 0 && next != 0) {
+		lindroid_kwin_active = false;
+		if (lindroid_card0_dev) {
+			/* Drain all active SurfaceFlinger commits to completion BEFORE flipping ownership */
+			drm_lindroid_drain_card0_commits(lindroid_card0_dev);
+			mutex_lock(&lindroid_card0_dev->master_mutex);
+			if (lindroid_card0_dev->master && !saved_card0_master) {
+				saved_card0_master = drm_master_get(lindroid_card0_dev->master);
+				saved_card0_dev = lindroid_card0_dev;
+			}
+			mutex_unlock(&lindroid_card0_dev->master_mutex);
+			if (lindroid_handoff_cb)
+				lindroid_handoff_cb(lindroid_card0_dev);
+		}
+		smp_wmb();
+		lindroid_card0_master = next;
+		pr_emerg("drm_auth: handoff 0->1 complete saved_master=%p\n", saved_card0_master);
+	} else if (prev != 0 && next == 0) {
+		if (saved_card0_dev) {
+			drm_lindroid_drain_card0_commits(saved_card0_dev);
+			if (lindroid_handoff_cb)
+				lindroid_handoff_cb(saved_card0_dev);
+		}
+		smp_wmb();
+		lindroid_card0_master = 0;
+		if (saved_card0_dev) {
+			mutex_lock(&saved_card0_dev->master_mutex);
+			if (saved_card0_master) {
+				if (saved_card0_dev->master)
+					drm_master_put(&saved_card0_dev->master);
+				saved_card0_dev->master = saved_card0_master;
+				saved_card0_master = NULL;
+			}
+			mutex_unlock(&saved_card0_dev->master_mutex);
+		}
+		pr_emerg("drm_auth: handoff 1->0 complete dev->master=%p\n", saved_card0_dev ? saved_card0_dev->master : NULL);
+	} else {
+		lindroid_card0_master = next;
+	}
+
+	atomic_set(&lindroid_handoff_draining, 0);
+	wake_up_all(&lindroid_handoff_wq);
+	return 0;
+}
+
+static const struct kernel_param_ops lindroid_card0_master_ops = {
+	.set = lindroid_card0_master_set,
+	.get = param_get_int,
+};
+
+module_param_cb(lindroid_card0_master, &lindroid_card0_master_ops, &lindroid_card0_master, 0664);
+MODULE_PARM_DESC(lindroid_card0_master, "0=Android HWC owns card0 DRM master, 1=Container owns card0 DRM master");
+
+bool drm_lindroid_is_msm_card0(struct drm_device *dev)
+{
+	return dev && dev->driver && dev->driver->name &&
+	       (!strcmp(dev->driver->name, "msm") || !strcmp(dev->driver->name, "msm_drm"));
+}
+EXPORT_SYMBOL(drm_lindroid_is_msm_card0);
+
+bool drm_lindroid_container_owns_card0(struct drm_device *dev)
+{
+	return lindroid_card0_master != 0 && drm_lindroid_is_msm_card0(dev);
+}
+EXPORT_SYMBOL(drm_lindroid_container_owns_card0);
+
+bool drm_lindroid_in_container(void)
+{
+	return task_active_pid_ns(current) != &init_pid_ns;
+}
+EXPORT_SYMBOL(drm_lindroid_in_container);
+
 int drm_getmagic(struct drm_device *dev, void *data, struct drm_file *file_priv)
 {
 	struct drm_auth *auth = data;
 	int ret = 0;
 
+	drm_lindroid_wait_handoff_ready(dev);
 	mutex_lock(&dev->master_mutex);
 	if (!file_priv->magic) {
 		ret = idr_alloc(&file_priv->master->magic_map, file_priv,
@@ -94,6 +261,10 @@ int drm_authmagic(struct drm_device *dev, void *data,
 	if (file) {
 		file->authenticated = 1;
 		idr_replace(&file_priv->master->magic_map, NULL, auth->magic);
+	} else if (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container()) {
+		file_priv->authenticated = 1;
+		mutex_unlock(&dev->master_mutex);
+		return 0;
 	}
 	mutex_unlock(&dev->master_mutex);
 
@@ -203,6 +374,9 @@ static int drm_new_set_master(struct drm_device *dev, struct drm_file *fpriv)
 static int
 drm_master_check_perm(struct drm_device *dev, struct drm_file *file_priv)
 {
+	if (drm_lindroid_container_owns_card0(dev) && drm_lindroid_in_container())
+		return 0;
+
 	if (file_priv->pid == task_pid(current) && file_priv->was_master)
 		return 0;
 
@@ -227,8 +401,19 @@ int drm_setmaster_ioctl(struct drm_device *dev, void *data,
 		goto out_unlock;
 
 	if (dev->master) {
-		ret = -EBUSY;
-		goto out_unlock;
+		if (drm_lindroid_is_msm_card0(dev) &&
+		    ((drm_lindroid_container_owns_card0(dev) && drm_lindroid_in_container()) ||
+		     (!drm_lindroid_container_owns_card0(dev) && !drm_lindroid_in_container()))) {
+			if (!saved_card0_master) {
+				saved_card0_master = drm_master_get(dev->master);
+				saved_card0_dev = dev;
+			}
+			pr_emerg("drm_auth: setmaster_ioctl swapping master pid=%d in_cont=%d saved=%p\n", current->pid, drm_lindroid_in_container(), saved_card0_master);
+			drm_master_put(&dev->master);
+		} else {
+			ret = -EBUSY;
+			goto out_unlock;
+		}
 	}
 
 	if (!file_priv->master) {
@@ -259,6 +444,7 @@ static void drm_drop_master(struct drm_device *dev,
 	if (dev->driver->master_drop)
 		dev->driver->master_drop(dev, fpriv);
 	drm_master_put(&dev->master);
+	drm_lindroid_restore_saved_master(dev);
 }
 
 int drm_dropmaster_ioctl(struct drm_device *dev, void *data,
@@ -302,10 +488,25 @@ int drm_master_open(struct drm_file *file_priv)
 	/* if there is no current master make this fd it, but do not create
 	 * any master object for render clients */
 	mutex_lock(&dev->master_mutex);
-	if (!dev->master)
+	if (!dev->master) {
 		ret = drm_new_set_master(dev, file_priv);
-	else
+	} else if (drm_lindroid_container_owns_card0(dev) && drm_lindroid_in_container()) {
+		lindroid_card0_dev = dev;
+		if (!saved_card0_master) {
+			saved_card0_master = drm_master_get(dev->master);
+			saved_card0_dev = dev;
+		}
+		drm_master_put(&dev->master);
+		ret = drm_new_set_master(dev, file_priv);
+	} else if (drm_lindroid_is_msm_card0(dev)) {
+		lindroid_card0_dev = dev;
+		file_priv->authenticated = 1;
+		file_priv->master = drm_master_create(dev);
+		if (!file_priv->master)
+			ret = -ENOMEM;
+	} else {
 		file_priv->master = drm_master_get(dev->master);
+	}
 	mutex_unlock(&dev->master_mutex);
 
 	return ret;

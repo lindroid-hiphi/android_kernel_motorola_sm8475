@@ -84,9 +84,16 @@ msm_gem_map_vma(struct msm_gem_address_space *aspace,
 
 	vma->mapped = true;
 
-	if (aspace && aspace->mmu)
+	if (aspace && aspace->mmu) {
+		extern u64 kgsl_shim_aspace_gpuaddr(struct msm_mmu *mmu, u64 iova);
 		ret = aspace->mmu->funcs->map(aspace->mmu, vma->iova, sgt,
 				size, prot);
+		if (!ret) {
+			u64 real_gpuaddr = kgsl_shim_aspace_gpuaddr(aspace->mmu, vma->iova);
+			if (real_gpuaddr)
+				vma->iova = real_gpuaddr;
+		}
+	}
 
 	if (ret) {
 		vma->mapped = false;

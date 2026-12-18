@@ -358,4 +358,15 @@ struct drm_msm_submitqueue_query {
 }
 #endif
 
+
+#ifndef MSM_PARAM_VA_START
+#define MSM_PARAM_VA_START   0x0e
+#define MSM_PARAM_VA_SIZE    0x0f
+#endif
+
+#ifndef MSM_INFO_SET_IOVA
+#define MSM_INFO_SET_IOVA    0x05
+#endif
+
+
 #endif /* __MSM_DRM_H__ */

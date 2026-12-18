@@ -348,7 +348,7 @@ void msm_rd_dump_submit(struct msm_rd_state *rd, struct msm_gem_submit *submit,
 	char msg[256];
 	int i, n;
 
-	if (!rd->open)
+	if (!rd || !rd->open)
 		return;
 
 	/* writing into fifo is serialized by caller, and
