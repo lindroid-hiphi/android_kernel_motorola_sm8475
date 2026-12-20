@@ -85,14 +85,22 @@ static struct shim_proc_ctx *shim_get_proc_ctx(struct msm_drm_private *p,
 	return pc;
 }
 
+struct msm_drm_private *msm_kgsl_shim_get_priv(void);
+
 static void shim_proc_ctx_release(struct kref *kref)
 {
 	struct shim_proc_ctx *pc = container_of(kref, struct shim_proc_ctx, ref);
 	const struct kgsl_shim_backend_ops *be = kgsl_shim_get_backend();
+	extern void msm_gem_address_space_destroy_force(struct msm_gem_address_space *aspace);
 
 	list_del(&pc->node);
+	{
+		struct msm_drm_private *sp = msm_kgsl_shim_get_priv();
+		if (sp && sp->wq)
+			flush_workqueue(sp->wq);
+	}
 	if (pc->aspace) {
-		msm_gem_address_space_put(pc->aspace);
+		msm_gem_address_space_destroy_force(pc->aspace);
 		pc->aspace = NULL;
 	} else if (pc->kgsl_priv && be && be->close_priv) {
 		be->close_priv(pc->kgsl_priv);
@@ -307,6 +315,13 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 						step = 4;
 						gaddr = kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value);
 					}
+				}
+				if (!gaddr) {
+					const struct kgsl_shim_backend_ops *be = kgsl_shim_get_backend();
+					struct page **pgs = msm_gem_get_pages(obj);
+					struct shim_ctx_wrap *w = container_of(ctx, struct shim_ctx_wrap, fpriv);
+					if (!IS_ERR(pgs) && be && be->map_sgt && w && w->kgsl_priv && msm_obj->sgt)
+						ret = be->map_sgt(w->kgsl_priv, msm_obj->sgt, obj->size, &gaddr);
 				}
 				if (gaddr)
 					args->value = gaddr;

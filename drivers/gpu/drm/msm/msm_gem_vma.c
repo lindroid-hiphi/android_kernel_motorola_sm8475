@@ -23,10 +23,24 @@ msm_gem_address_space_destroy(struct kref *kref)
 }
 
 
+void msm_gem_address_space_destroy_force(struct msm_gem_address_space *aspace)
+{
+	if (!aspace)
+		return;
+	drm_mm_takedown(&aspace->mm);
+	if (aspace->mmu)
+		aspace->mmu->funcs->destroy(aspace->mmu);
+	put_pid(aspace->pid);
+	kfree(aspace);
+}
+
 void msm_gem_address_space_put(struct msm_gem_address_space *aspace)
 {
-	if (aspace)
-		kref_put(&aspace->kref, msm_gem_address_space_destroy);
+	if (!aspace)
+		return;
+	if (aspace->name && !strcmp(aspace->name, "kgsl-ctx-aspace"))
+		return;
+	kref_put(&aspace->kref, msm_gem_address_space_destroy);
 }
 
 struct msm_gem_address_space *
