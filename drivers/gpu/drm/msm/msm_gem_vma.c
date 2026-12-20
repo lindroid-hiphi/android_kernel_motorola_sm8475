@@ -23,24 +23,10 @@ msm_gem_address_space_destroy(struct kref *kref)
 }
 
 
-void msm_gem_address_space_destroy_force(struct msm_gem_address_space *aspace)
-{
-	if (!aspace)
-		return;
-	drm_mm_takedown(&aspace->mm);
-	if (aspace->mmu)
-		aspace->mmu->funcs->destroy(aspace->mmu);
-	put_pid(aspace->pid);
-	kfree(aspace);
-}
-
 void msm_gem_address_space_put(struct msm_gem_address_space *aspace)
 {
-	if (!aspace)
-		return;
-	if (aspace->name && !strcmp(aspace->name, "kgsl-ctx-aspace"))
-		return;
-	kref_put(&aspace->kref, msm_gem_address_space_destroy);
+	if (aspace)
+		kref_put(&aspace->kref, msm_gem_address_space_destroy);
 }
 
 struct msm_gem_address_space *
@@ -129,8 +115,6 @@ void msm_gem_close_vma(struct msm_gem_address_space *aspace,
 	/* vma->iova allocated via atomic counter when shimmed */
 
 	vma->iova = 0;
-
-	msm_gem_address_space_put(aspace);
 }
 
 /* Initialize a new vma and allocate an iova for it */
@@ -154,8 +138,6 @@ int msm_gem_init_vma(struct msm_gem_address_space *aspace,
 
 	vma->iova = next;
 	vma->mapped = false;
-
-	kref_get(&aspace->kref);
 
 	return 0;
 }

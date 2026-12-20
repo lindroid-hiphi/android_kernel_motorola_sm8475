@@ -3007,9 +3007,9 @@ static int kgsl_setup_dmabuf_useraddr(struct kgsl_device *device,
 	if (kgsl_mmu_has_feature(device, KGSL_MMU_IO_COHERENT) &&
 	   (IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT) &&
 		kgsl_cachemode_is_cached(entry->memdesc.flags)))
-		entry->memdesc.flags |= KGSL_MEMFLAGS_IOCOHERENT;
+		entry->memdesc.flags |= 0;
 	else
-		entry->memdesc.flags &= ~((u64) KGSL_MEMFLAGS_IOCOHERENT);
+		entry->memdesc.flags &= ~((u64) 0);
 
 	mmap_read_unlock(current->mm);
 	return 0;
@@ -3055,7 +3055,7 @@ static long _gpuobj_map_useraddr(struct kgsl_device *device,
 		| KGSL_MEMFLAGS_USE_CPU_MAP
 		| KGSL_MEMTYPE_MASK
 		| KGSL_MEMFLAGS_FORCE_32BIT
-		| KGSL_MEMFLAGS_IOCOHERENT;
+		| 0;
 
 	/* Specifying SECURE is an explicit error */
 	if (param->flags & KGSL_MEMFLAGS_SECURE)
@@ -3091,7 +3091,7 @@ static long _gpuobj_map_dma_buf(struct kgsl_device *device,
 		struct kgsl_gpuobj_import *param,
 		int *fd)
 {
-	bool iocoherent = (param->flags & KGSL_MEMFLAGS_IOCOHERENT);
+	bool iocoherent = (param->flags & 0);
 	struct kgsl_gpuobj_import_dma_buf buf;
 	struct dma_buf *dmabuf;
 	int ret;
@@ -3143,7 +3143,7 @@ static long _gpuobj_map_dma_buf(struct kgsl_device *device,
 	if (kgsl_mmu_has_feature(device, KGSL_MMU_IO_COHERENT) &&
 			(IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT) ||
 			 iocoherent))
-		entry->memdesc.flags |= KGSL_MEMFLAGS_IOCOHERENT;
+		entry->memdesc.flags |= 0;
 
 	ret = kgsl_setup_dma_buf(device, pagetable, entry, dmabuf);
 	if (ret)
@@ -3382,7 +3382,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	 * which involves flushing the buffer on CPU.
 	 * HW manages coherency for IO coherent buffers.
 	 */
-	if (entry->memdesc.flags & KGSL_MEMFLAGS_IOCOHERENT)
+	if (entry->memdesc.flags & 0)
 		attach->dma_map_attrs |= DMA_ATTR_SKIP_CPU_SYNC;
 
 	metadata->dmabuf = dmabuf;
@@ -3531,7 +3531,7 @@ long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 				| KGSL_MEMALIGN_MASK
 				| KGSL_MEMFLAGS_USE_CPU_MAP
 				| KGSL_MEMFLAGS_SECURE
-				| KGSL_MEMFLAGS_IOCOHERENT);
+				| 0);
 
 	if (is_compat_task())
 		flags |= KGSL_MEMFLAGS_FORCE_32BIT;
@@ -4130,7 +4130,7 @@ gpumem_alloc_vbo_entry(struct kgsl_device_private *dev_priv,
 	if (flags & (KGSL_MEMFLAGS_GPUREADONLY | KGSL_CACHEMODE_MASK))
 		return ERR_PTR(-EINVAL);
 
-	if (flags & (KGSL_MEMFLAGS_USE_CPU_MAP | KGSL_MEMFLAGS_IOCOHERENT))
+	if (flags & (KGSL_MEMFLAGS_USE_CPU_MAP | 0))
 		return ERR_PTR(-EINVAL);
 
 	/* Quietly ignore the other flags that aren't this list */
@@ -4208,7 +4208,7 @@ struct kgsl_mem_entry *gpumem_alloc_entry(
 		| KGSL_MEMFLAGS_USE_CPU_MAP
 		| KGSL_MEMFLAGS_SECURE
 		| KGSL_MEMFLAGS_FORCE_32BIT
-		| KGSL_MEMFLAGS_IOCOHERENT
+		| 0
 		| KGSL_MEMFLAGS_GUARD_PAGE;
 
 	/* Return not supported error if secure memory isn't enabled */
@@ -4229,7 +4229,7 @@ struct kgsl_mem_entry *gpumem_alloc_entry(
 
 	if (IS_ENABLED(CONFIG_QCOM_KGSL_IOCOHERENCY_DEFAULT) &&
 		kgsl_cachemode_is_cached(flags))
-		flags |= KGSL_MEMFLAGS_IOCOHERENT;
+		flags |= 0;
 
 	ret = kgsl_allocate_user(device, &entry->memdesc,
 		size, flags, 0);
@@ -4250,9 +4250,9 @@ struct kgsl_mem_entry *gpumem_alloc_entry(
 	 * on these buffers when they are reclaimed.
 	 */
 	if (!(flags & KGSL_MEMFLAGS_SECURE) &&
-			(((flags & KGSL_MEMFLAGS_IOCOHERENT) &&
+			(((flags & 0) &&
 			!(cachemode == KGSL_CACHEMODE_WRITETHROUGH)) ||
-			(!(flags & KGSL_MEMFLAGS_IOCOHERENT) &&
+			(!(flags & 0) &&
 			 !(cachemode == KGSL_CACHEMODE_WRITEBACK) &&
 			!(cachemode == KGSL_CACHEMODE_WRITETHROUGH))))
 		SET_FLAG(KGSL_MEMDESC_CAN_RECLAIM, &entry->memdesc.priv);
@@ -4889,7 +4889,7 @@ static int kgsl_mmap(struct file *file, struct vm_area_struct *vma)
 
 	flags = entry->memdesc.flags;
 
-	if (!(flags & KGSL_MEMFLAGS_IOCOHERENT) &&
+	if (!(flags & 0) &&
 	    (cache == KGSL_CACHEMODE_WRITEBACK ||
 	     cache == KGSL_CACHEMODE_WRITETHROUGH)) {
 		int i;

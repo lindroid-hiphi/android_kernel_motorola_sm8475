@@ -130,13 +130,19 @@ static struct page **get_pages(struct drm_gem_object *obj)
 
 		msm_obj->pages = p;
 
-		msm_obj->sgt = drm_prime_pages_to_sg(dev, p, npages);
-		if (IS_ERR(msm_obj->sgt)) {
-			void *ptr = ERR_CAST(msm_obj->sgt);
-
-			DRM_DEV_ERROR(dev->dev, "failed to allocate sgt\n");
-			msm_obj->sgt = NULL;
-			return ptr;
+		{
+			struct sg_table *sgt = kmalloc(sizeof(*sgt), GFP_KERNEL);
+			int sg_ret;
+			if (!sgt)
+				return ERR_PTR(-ENOMEM);
+			sg_ret = sg_alloc_table_from_pages(sgt, p, npages, 0,
+							   (size_t)npages << PAGE_SHIFT, GFP_KERNEL);
+			if (sg_ret) {
+				kfree(sgt);
+				DRM_DEV_ERROR(dev->dev, "failed to allocate sgt: %d\n", sg_ret);
+				return ERR_PTR(sg_ret);
+			}
+			msm_obj->sgt = sgt;
 		}
 
 		/* For non-cached buffers, ensure the new pages are clean
