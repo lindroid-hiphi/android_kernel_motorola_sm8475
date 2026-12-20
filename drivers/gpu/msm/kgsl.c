@@ -1,3 +1,7 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
 #include <linux/types.h>
 extern bool drm_lindroid_in_container(void);
 // SPDX-License-Identifier: GPL-2.0-only
@@ -5519,41 +5523,99 @@ static const struct dma_buf_ops kgsl_shim_sgt_ops = {
 int kgsl_shim_map_sgt(void *priv, struct sg_table *sgt, size_t len, u64 *gpuaddr)
 {
 	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_process_private *private;
+	struct kgsl_device *device;
+	struct kgsl_mem_entry *entry;
+	struct kgsl_dma_buf_meta *metadata;
 	DEFINE_DMA_BUF_EXPORT_INFO(exp);
 	struct dma_buf *dmabuf;
-	struct kgsl_map_user_mem req = {
-		.memtype = KGSL_USER_MEM_TYPE_ION,
-		.len = len,
-	};
-	int fd, ret;
+	struct dma_buf_attachment *attach;
+	struct sg_table *mapped_sgt;
+	int ret;
 
 	if (!dev_priv || !sgt || !gpuaddr)
 		return -EINVAL;
+
+	private = dev_priv->process_priv;
+	device = dev_priv->device;
+	len = PAGE_ALIGN(len);
 
 	exp.ops = &kgsl_shim_sgt_ops;
 	exp.size = len;
 	exp.flags = O_RDWR | O_CLOEXEC;
 	exp.priv = sgt;
-
 	dmabuf = dma_buf_export(&exp);
 	if (IS_ERR(dmabuf))
 		return PTR_ERR(dmabuf);
 
-	fd = dma_buf_fd(dmabuf, O_CLOEXEC);
-	if (fd < 0) {
+	entry = kgsl_mem_entry_create();
+	if (!entry) {
 		dma_buf_put(dmabuf);
-		return fd;
+		return -ENOMEM;
 	}
 
-	req.fd = fd;
-	if (len >= 65536)
-		pr_emerg("kgsl_map_sgt: len=%zu orig_nents=%u fd=%d\n", len, sgt->orig_nents, fd);
-	ret = kgsl_ioctl_map_user_mem(dev_priv, IOCTL_KGSL_MAP_USER_MEM, &req);
-	pr_emerg("kgsl_map_sgt: len=%zu ret=%d gpuaddr=0x%lx\n", len, ret, req.gpuaddr);
-	__close_fd(current->files, fd);
-	if (!ret)
-		*gpuaddr = req.gpuaddr;
-	return ret;
+	kgsl_memdesc_init(device, &entry->memdesc,
+		FIELD_PREP(KGSL_CACHEMODE_MASK, KGSL_CACHEMODE_WRITEBACK));
+
+	metadata = kzalloc(sizeof(*metadata), GFP_KERNEL);
+	if (!metadata) {
+		dma_buf_put(dmabuf);
+		kfree(entry);
+		return -ENOMEM;
+	}
+
+	attach = dma_buf_attach(dmabuf, device->dev);
+	if (IS_ERR(attach)) {
+		ret = PTR_ERR(attach);
+		kfree(metadata);
+		dma_buf_put(dmabuf);
+		kfree(entry);
+		return ret;
+	}
+
+	mapped_sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(mapped_sgt)) {
+		ret = PTR_ERR(mapped_sgt);
+		dma_buf_detach(dmabuf, attach);
+		kfree(metadata);
+		dma_buf_put(dmabuf);
+		kfree(entry);
+		return ret;
+	}
+
+	metadata->dmabuf = dmabuf;
+	metadata->attach = attach;
+	metadata->entry = entry;
+	metadata->table = mapped_sgt;
+	entry->priv_data = metadata;
+	entry->memdesc.pagetable = private->pagetable;
+	entry->memdesc.size = len;
+	entry->memdesc.sgt = mapped_sgt;
+	entry->memdesc.ops = &kgsl_dmabuf_ops;
+	entry->memdesc.flags |= (uint64_t)KGSL_MEMFLAGS_USERMEM_ION;
+	add_dmabuf_list(metadata);
+
+	if (len >= SZ_2M)
+		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_2M));
+	else if (len >= SZ_1M)
+		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_1M));
+	else if (len >= SZ_64K)
+		kgsl_memdesc_set_align(&entry->memdesc, ilog2(SZ_64K));
+
+	ret = kgsl_mem_entry_attach_and_map(device, private, entry);
+	LINDROID_LOG("kgsl_map_sgt: len=%zu ret=%d gpuaddr=0x%llx\n", len, ret, entry->memdesc.gpuaddr);
+	if (ret) {
+		kgsl_sharedmem_free(&entry->memdesc);
+		kfree(entry);
+		return ret;
+	}
+
+	*gpuaddr = entry->memdesc.gpuaddr;
+	KGSL_STATS_ADD(len, &kgsl_driver.stats.mapped, &kgsl_driver.stats.mapped_max);
+	kgsl_process_add_stats(private, kgsl_memdesc_usermem_type(&entry->memdesc), len);
+	kgsl_mem_entry_commit_process(entry);
+	kgsl_mem_entry_put(entry);
+	return 0;
 }
 
 
@@ -5564,8 +5626,7 @@ void kgsl_shim_unmap_gpuaddr(void *priv, u64 gpuaddr)
 
 	if (!dev_priv || !gpuaddr)
 		return;
-	if (current->mm)
-		kgsl_ioctl_sharedmem_free(dev_priv, IOCTL_KGSL_SHAREDMEM_FREE, &req);
+	kgsl_ioctl_sharedmem_free(dev_priv, IOCTL_KGSL_SHAREDMEM_FREE, &req);
 }
 
 
@@ -5584,7 +5645,7 @@ int kgsl_shim_submit_ibs(void *priv, u32 ctxt_id, const struct kgsl_shim_ib *ibs
 		return -EINVAL;
 
 	trace_this = drm_lindroid_in_container();
-	if (trace_this) { pr_emerg("kgsl_shim: submit_ibs enter ctxt=%u nr_ibs=%u\n", ctxt_id, nr_ibs); }
+	if (trace_this) { LINDROID_LOG("kgsl_shim: submit_ibs enter ctxt=%u nr_ibs=%u\n", ctxt_id, nr_ibs); }
 	device = dev_priv->device;
 	context = kgsl_context_get_owner(dev_priv, ctxt_id);
 	if (!context)
@@ -5611,23 +5672,23 @@ int kgsl_shim_submit_ibs(void *priv, u32 ctxt_id, const struct kgsl_shim_ib *ibs
 
 	kgsl_reclaim_to_pinned_state(dev_priv->process_priv);
 	if (trace_this) {
-		pr_emerg("kgsl_shim: queue_cmds ctxt=%u nr_ibs=%u ib0=0x%llx sz=%llu\n",
+		LINDROID_LOG("kgsl_shim: queue_cmds ctxt=%u nr_ibs=%u ib0=0x%llx sz=%llu\n",
 			 ctxt_id, nr_ibs, ibs[0].gpuaddr, ibs[0].size);
 		}
 	ret = device->ftbl->queue_cmds(dev_priv, context, drawobj, 1, &ts);
 	if (ret && ret != -EPROTO) {
-		pr_emerg("kgsl_shim: queue_cmds failed ret=%d\n", ret);
+		LINDROID_LOG("kgsl_shim: queue_cmds failed ret=%d\n", ret);
 			kgsl_drawobj_destroy(drawobj[0]);
 		kgsl_context_put(context);
 		return ret;
 	}
 	if (trace_this) {
-		pr_emerg("kgsl_shim: waittimestamp ctxt=%u ts=%u\n", ctxt_id, ts);
+		LINDROID_LOG("kgsl_shim: waittimestamp ctxt=%u ts=%u\n", ctxt_id, ts);
 		}
 	if (device->ftbl->waittimestamp)
-		device->ftbl->waittimestamp(device, context, ts, 200);
+		device->ftbl->waittimestamp(device, context, ts, 5000);
 	if (trace_this) {
-		pr_emerg("kgsl_shim: submit done ctxt=%u ts=%u\n", ctxt_id, ts);
+		LINDROID_LOG("kgsl_shim: submit done ctxt=%u ts=%u\n", ctxt_id, ts);
 		}
 
 	kgsl_context_put(context);
@@ -5716,22 +5777,14 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 		return ret;
 	}
 
-	mapped_sgt = kzalloc(sizeof(*mapped_sgt), GFP_KERNEL);
-	if (!mapped_sgt || sg_alloc_table(mapped_sgt, sgt->orig_nents, GFP_KERNEL)) {
-		kfree(mapped_sgt);
+	mapped_sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
+	if (IS_ERR(mapped_sgt)) {
+		ret = PTR_ERR(mapped_sgt);
 		dma_buf_detach(dmabuf, attach);
 		kfree(metadata);
 		dma_buf_put(dmabuf);
 		kfree(entry);
-		return -ENOMEM;
-	}
-	{
-		struct scatterlist *s, *d = mapped_sgt->sgl;
-		int k;
-		for_each_sg(sgt->sgl, s, sgt->orig_nents, k) {
-			sg_set_page(d, sg_page(s), s->length, s->offset);
-			d = sg_next(d);
-		}
+		return ret;
 	}
 
 	metadata->dmabuf = dmabuf;

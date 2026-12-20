@@ -1,3 +1,7 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
 #include <linux/delay.h>
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/module.h>
@@ -201,7 +205,7 @@ static int shim_open(struct drm_device *dev, struct drm_file *file, void **ctx_o
 	ctx->aspace = wrap->proc->aspace ? msm_gem_address_space_get(wrap->proc->aspace) : NULL;
 	ctx->seqno = adreno_kgsl_create_file_ctxt(p->gpu, cpriv);
 
-	pr_emerg("shim: open pid=%d wrap=%p cpriv=%p aspace=%p ctxt=%u\n", current->pid, wrap, cpriv, ctx->aspace, ctx->seqno);
+	LINDROID_LOG("shim: open pid=%d wrap=%p cpriv=%p aspace=%p ctxt=%u\n", current->pid, wrap, cpriv, ctx->aspace, ctx->seqno);
 	*ctx_out = wrap;
 	return 0;
 }
@@ -215,7 +219,7 @@ static void shim_postclose(struct drm_device *dev, struct drm_file *file, void *
 
 	if (!wrap || !shim_priv)
 		return;
-	pr_emerg("shim: postclose pid=%d wrap=%p cpriv=%p\n", current->pid, wrap, wrap->kgsl_priv);
+	LINDROID_LOG("shim: postclose pid=%d wrap=%p cpriv=%p\n", current->pid, wrap, wrap->kgsl_priv);
 
 	ctx = &wrap->fpriv;
 	mutex_lock(&wrap->ext_lock);
@@ -235,8 +239,6 @@ static void shim_postclose(struct drm_device *dev, struct drm_file *file, void *
 		msm_gem_address_space_put(ctx->aspace);
 		ctx->aspace = NULL;
 	}
-	if (shim_priv && shim_priv->wq)
-		flush_workqueue(shim_priv->wq);
 	shim_put_proc_ctx(wrap->proc);
 	kfree(wrap);
 }
@@ -315,9 +317,9 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 			}
 			mutex_unlock(&get_iova_lock);
 			if (ret || !args->value) {
-				pr_emerg("msm_shim: GET_IOVA fail step=%d obj=%p size=%zu flags=0x%x imp=%p filp=%p ret=%d val=0x%llx\n",
+				LINDROID_LOG("msm_shim: GET_IOVA fail step=%d obj=%p size=%zu flags=0x%x imp=%p filp=%p ret=%d val=0x%llx\n",
 					 step, obj, obj->size, msm_obj->flags, obj->import_attach, obj->filp, ret, args->value);
-				msleep(200);
+				LINDROID_DELAY();
 			}
 			break;
 		}
@@ -433,7 +435,7 @@ static void shim_gem_free(struct drm_gem_object *obj)
 {
 	{
 		static bool sgf_logged;
-		if (!sgf_logged) { sgf_logged = true; pr_emerg("shim_entry: first gem_free obj=%p size=%zu\n", obj, obj ? obj->size : 0); }
+		if (!sgf_logged) { sgf_logged = true; LINDROID_LOG("shim_entry: first gem_free obj=%p size=%zu\n", obj, obj ? obj->size : 0); }
 	}
 	if (shim_priv && shim_dev) {
 		struct msm_gem_object *mobj = to_msm_bo(obj);
@@ -461,7 +463,7 @@ static struct drm_gem_object *shim_prime_import(struct drm_device *dev,
 
 	{
 		static bool spi_logged;
-		if (!spi_logged) { spi_logged = true; pr_emerg("shim_entry: first prime_import size=%zu\n", dma_buf ? dma_buf->size : 0); }
+		if (!spi_logged) { spi_logged = true; LINDROID_LOG("shim_entry: first prime_import size=%zu\n", dma_buf ? dma_buf->size : 0); }
 	}
 	ensure_shim_priv(dev);
 	if (!shim_dev || !shim_pdev)
@@ -490,7 +492,7 @@ static struct drm_gem_object *shim_prime_import(struct drm_device *dev,
 
 	obj = msm_gem_prime_import_sg_table(shim_dev, attach, sgt);
 	if (IS_ERR(obj)) {
-		pr_emerg("shim_prime_import: import_sg_table failed ret=%ld size=%zu\n", PTR_ERR(obj), dma_buf->size);
+		LINDROID_LOG("shim_prime_import: import_sg_table failed ret=%ld size=%zu\n", PTR_ERR(obj), dma_buf->size);
 		dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
 		dma_buf_detach(dma_buf, attach);
 		dma_buf_put(dma_buf);

@@ -1,3 +1,7 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
 /*
  * Copyright (C) 2014 Red Hat
  * Copyright (C) 2014 Intel Corp.
@@ -1299,7 +1303,7 @@ static int drm_lindroid_noop_atomic(struct drm_device *dev, struct drm_mode_atom
 
 	{
 		static bool noop_logged;
-		if (!noop_logged) { noop_logged = true; pr_emerg("drm_uapi: first host noop_atomic pid=%d objs=%u\n", current->pid, arg->count_objs); }
+		if (!noop_logged) { noop_logged = true; LINDROID_LOG("drm_uapi: first host noop_atomic pid=%d objs=%u\n", current->pid, arg->count_objs); }
 	}
 	drm_lindroid_trigger_handoff_reset(dev);
 
@@ -1487,7 +1491,7 @@ retry:
 			static bool logged_first;
 			if (!logged_first) {
 				logged_first = true;
-				pr_emerg("drm_uapi: first container nonblock commit flags=0x%x objs=%u\n", arg->flags, arg->count_objs);
+				LINDROID_LOG("drm_uapi: first container nonblock commit flags=0x%x objs=%u\n", arg->flags, arg->count_objs);
 			}
 		}
 		ret = drm_atomic_nonblocking_commit(state);

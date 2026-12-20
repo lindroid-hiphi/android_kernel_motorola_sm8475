@@ -1,3 +1,8 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
+#include <linux/delay.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (c) 2021, The Linux Foundation. All rights reserved.
@@ -568,7 +573,7 @@ static void process_ctx_bad(struct adreno_device *adreno_dev)
 
 	if (adreno_dev && adreno_dev->hwsched.ctxt_bad) {
 		struct hfi_context_bad_cmd *bad = adreno_dev->hwsched.ctxt_bad;
-		pr_emerg("GPU_FAULT: err=%u ctxt=%u ts=%u\n",
+		LINDROID_LOG("GPU_FAULT: err=%u ctxt=%u ts=%u\n",
 			 bad->error, bad->gc.ctxt_id, bad->gc.ts);
 	}
 

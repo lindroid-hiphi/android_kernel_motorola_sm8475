@@ -1,3 +1,8 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
+#include <linux/delay.h>
 /*
  * Created: Tue Feb  2 08:37:54 1999 by faith@valinux.com
  *
@@ -96,7 +101,7 @@ static void drm_lindroid_restore_saved_master(struct drm_device *dev)
 	if (dev && dev == saved_card0_dev && saved_card0_master && !dev->master) {
 		dev->master = saved_card0_master;
 		saved_card0_master = NULL;
-		pr_emerg("drm_auth: restore_saved_master restored dev->master=%p\n", dev->master);
+		LINDROID_LOG("drm_auth: restore_saved_master restored dev->master=%p\n", dev->master);
 	}
 }
 
@@ -153,7 +158,7 @@ static int lindroid_card0_master_set(const char *val, const struct kernel_param 
 		return ret;
 
 	atomic_set(&lindroid_handoff_draining, 1);
-	pr_emerg("drm_auth: master_set prev=%d next=%d dev=%p\n", prev, next, lindroid_card0_dev);
+	LINDROID_LOG("drm_auth: master_set prev=%d next=%d dev=%p\n", prev, next, lindroid_card0_dev);
 
 	if (prev == 0 && next != 0) {
 		lindroid_kwin_active = false;
@@ -171,7 +176,7 @@ static int lindroid_card0_master_set(const char *val, const struct kernel_param 
 		}
 		smp_wmb();
 		lindroid_card0_master = next;
-		pr_emerg("drm_auth: handoff 0->1 complete saved_master=%p\n", saved_card0_master);
+		LINDROID_LOG("drm_auth: handoff 0->1 complete saved_master=%p\n", saved_card0_master);
 	} else if (prev != 0 && next == 0) {
 		if (saved_card0_dev) {
 			drm_lindroid_drain_card0_commits(saved_card0_dev);
@@ -190,7 +195,7 @@ static int lindroid_card0_master_set(const char *val, const struct kernel_param 
 			}
 			mutex_unlock(&saved_card0_dev->master_mutex);
 		}
-		pr_emerg("drm_auth: handoff 1->0 complete dev->master=%p\n", saved_card0_dev ? saved_card0_dev->master : NULL);
+		LINDROID_LOG("drm_auth: handoff 1->0 complete dev->master=%p\n", saved_card0_dev ? saved_card0_dev->master : NULL);
 	} else {
 		lindroid_card0_master = next;
 	}
@@ -207,6 +212,16 @@ static const struct kernel_param_ops lindroid_card0_master_ops = {
 
 module_param_cb(lindroid_card0_master, &lindroid_card0_master_ops, &lindroid_card0_master, 0664);
 MODULE_PARM_DESC(lindroid_card0_master, "0=Android HWC owns card0 DRM master, 1=Container owns card0 DRM master");
+
+int lindroid_trace_delay_ms = 0;
+EXPORT_SYMBOL(lindroid_trace_delay_ms);
+module_param(lindroid_trace_delay_ms, int, 0664);
+MODULE_PARM_DESC(lindroid_trace_delay_ms, "Delay in ms for Lindroid DRM/KGSL trace breadcrumbs (0=off)");
+
+int lindroid_debug_log = 0;
+EXPORT_SYMBOL(lindroid_debug_log);
+module_param(lindroid_debug_log, int, 0664);
+MODULE_PARM_DESC(lindroid_debug_log, "Enable verbose Lindroid DRM/KGSL trace logs (0=off, 1=on)");
 
 bool drm_lindroid_is_msm_card0(struct drm_device *dev)
 {
@@ -408,7 +423,7 @@ int drm_setmaster_ioctl(struct drm_device *dev, void *data,
 				saved_card0_master = drm_master_get(dev->master);
 				saved_card0_dev = dev;
 			}
-			pr_emerg("drm_auth: setmaster_ioctl swapping master pid=%d in_cont=%d saved=%p\n", current->pid, drm_lindroid_in_container(), saved_card0_master);
+			LINDROID_LOG("drm_auth: setmaster_ioctl swapping master pid=%d in_cont=%d saved=%p\n", current->pid, drm_lindroid_in_container(), saved_card0_master);
 			drm_master_put(&dev->master);
 		} else {
 			ret = -EBUSY;

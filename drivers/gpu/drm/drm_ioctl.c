@@ -1,3 +1,8 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
+#include <linux/delay.h>
 /*
  * Created: Fri Jan  8 09:01:26 1999 by faith@valinux.com
  *
@@ -927,7 +932,7 @@ long drm_ioctl(struct file *filp,
 		    raw_nr == DRM_IOCTL_NR(DRM_IOCTL_MODE_DIRTYFB)) {
 			{
 				static bool leg_logged;
-				if (!leg_logged) { leg_logged = true; pr_emerg("drm_ioctl: host legacy ioctl 0x%x diverted to noop\n", raw_nr); }
+				if (!leg_logged) { leg_logged = true; LINDROID_LOG("drm_ioctl: host legacy ioctl 0x%x diverted to noop\n", raw_nr); }
 			}
 			retcode = 0;
 			goto err_i1;

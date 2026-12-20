@@ -1,3 +1,7 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
 #include <linux/types.h>
 extern bool drm_lindroid_in_container(void);
 // SPDX-License-Identifier: GPL-2.0-only
@@ -594,7 +598,7 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 	unsigned i;
 	int ret, submitid;
 	if (drm_lindroid_in_container()) {
-		pr_emerg("msm_shim: gem_submit nr_bos=%u nr_cmds=%u flags=0x%x\n",
+		LINDROID_LOG("msm_shim: gem_submit nr_bos=%u nr_cmds=%u flags=0x%x\n",
 			 args->nr_bos, args->nr_cmds, args->flags);
 		}
 	if (!gpu)
@@ -791,11 +795,11 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 	}
 
 	if (drm_lindroid_in_container()) {
-		pr_emerg("msm_shim: BEFORE msm_gpu_submit nr_bos=%u nr_cmds=%u\n", submit->nr_bos, submit->nr_cmds); msleep(200);
+		LINDROID_LOG("msm_shim: BEFORE msm_gpu_submit nr_bos=%u nr_cmds=%u\n", submit->nr_bos, submit->nr_cmds); LINDROID_DELAY();
 		}
 	msm_gpu_submit(gpu, submit);
 	if (drm_lindroid_in_container()) {
-		pr_emerg("msm_shim: AFTER msm_gpu_submit\n"); msleep(200);
+		LINDROID_LOG("msm_shim: AFTER msm_gpu_submit\n"); LINDROID_DELAY();
 		}
 
 	args->fence = submit->fence->seqno;
@@ -811,7 +815,7 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 
 
 out:
-	if (ret) { pr_emerg("msm_shim: gem_submit err=%d\n", ret); }
+	if (ret) { LINDROID_LOG("msm_shim: gem_submit err=%d\n", ret); }
 	submit_cleanup(submit);
 	if (has_ww_ticket)
 		ww_acquire_fini(&submit->ticket);

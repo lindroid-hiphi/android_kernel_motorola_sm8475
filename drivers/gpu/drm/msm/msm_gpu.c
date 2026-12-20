@@ -1,3 +1,7 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
 #include <linux/types.h>
 extern bool drm_lindroid_in_container(void);
 #include <linux/delay.h>
@@ -527,7 +531,7 @@ static void recover_worker(struct work_struct *work)
 			struct msm_ringbuffer *ring = gpu->rb[i];
 
 			list_for_each_entry(submit, &ring->submits, node)
-				if (drm_lindroid_in_container()) { pr_emerg("msm_gpu: 2 before funcs->submit\n"); }
+				if (drm_lindroid_in_container()) { LINDROID_LOG("msm_gpu: 2 before funcs->submit\n"); }
 	gpu->funcs->submit(gpu, submit);
 		}
 	}
@@ -700,7 +704,7 @@ static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
 	trace_msm_gpu_submit_retired(submit, elapsed, clock,
 		stats->alwayson_start, stats->alwayson_end);
 
-	if (drm_lindroid_in_container()) { pr_emerg("msm_gpu: 1 before bo loop nr_bos=%u\n", submit->nr_bos); }
+	if (drm_lindroid_in_container()) { LINDROID_LOG("msm_gpu: 1 before bo loop nr_bos=%u\n", submit->nr_bos); }
 	for (i = 0; i < submit->nr_bos; i++) {
 		struct msm_gem_object *msm_obj = submit->bos[i].obj;
 

@@ -1,3 +1,7 @@
+extern int lindroid_trace_delay_ms;
+extern int lindroid_debug_log;
+#define LINDROID_LOG(fmt, ...) do { if (unlikely(lindroid_debug_log)) pr_emerg(fmt, ##__VA_ARGS__); } while (0)
+#define LINDROID_DELAY() do { if (unlikely(lindroid_trace_delay_ms > 0)) msleep(lindroid_trace_delay_ms); } while (0)
 #include <linux/types.h>
 extern bool drm_lindroid_in_container(void);
 #include <linux/delay.h>
@@ -290,7 +294,7 @@ static void adreno_kgsl_submit(struct msm_gpu *gpu, struct msm_gem_submit *submi
 	bool trace_ag = drm_lindroid_in_container();
 
 	if (trace_ag) {
-		pr_emerg("adreno_kgsl: 1 submit enter nr_cmds=%u\n", submit->nr_cmds);
+		LINDROID_LOG("adreno_kgsl: 1 submit enter nr_cmds=%u\n", submit->nr_cmds);
 		}
 
 	if (!kgpu->kgsl_priv || !submit->nr_cmds)
@@ -343,12 +347,12 @@ static void adreno_kgsl_submit(struct msm_gpu *gpu, struct msm_gem_submit *submi
 		if (!sub_priv)
 			sub_priv = kgpu->kgsl_priv;
 		if (trace_ag) {
-			pr_emerg("adreno_kgsl: 2 calling submit_ibs ncmds=%u ctxt=%u\n", ncmds, ctxt_id);
+			LINDROID_LOG("adreno_kgsl: 2 calling submit_ibs ncmds=%u ctxt=%u\n", ncmds, ctxt_id);
 				}
 		if (ncmds)
 			kgsl_backend->submit_ibs(sub_priv, ctxt_id, ibs, ncmds, KGSL_CMDBATCH_END_OF_FRAME);
 		if (trace_ag) {
-			pr_emerg("adreno_kgsl: 3 after submit_ibs\n"); msleep(200);
+			LINDROID_LOG("adreno_kgsl: 3 after submit_ibs\n"); LINDROID_DELAY();
 				}
 	}
 	kfree(ibs);
