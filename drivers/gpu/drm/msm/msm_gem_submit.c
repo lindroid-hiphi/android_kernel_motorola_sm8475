@@ -596,8 +596,7 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 	if (drm_lindroid_in_container()) {
 		pr_emerg("msm_shim: gem_submit nr_bos=%u nr_cmds=%u flags=0x%x\n",
 			 args->nr_bos, args->nr_cmds, args->flags);
-		msleep(200);
-	}
+		}
 	if (!gpu)
 		return -ENXIO;
 
@@ -792,14 +791,12 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 	}
 
 	if (drm_lindroid_in_container()) {
-		pr_emerg("msm_shim: BEFORE msm_gpu_submit nr_bos=%u nr_cmds=%u\n", submit->nr_bos, submit->nr_cmds);
-		msleep(200);
-	}
+		pr_emerg("msm_shim: BEFORE msm_gpu_submit nr_bos=%u nr_cmds=%u\n", submit->nr_bos, submit->nr_cmds); msleep(200);
+		}
 	msm_gpu_submit(gpu, submit);
 	if (drm_lindroid_in_container()) {
-		pr_emerg("msm_shim: AFTER msm_gpu_submit\n");
-		msleep(200);
-	}
+		pr_emerg("msm_shim: AFTER msm_gpu_submit\n"); msleep(200);
+		}
 
 	args->fence = submit->fence->seqno;
 
@@ -814,12 +811,11 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 
 
 out:
-	if (ret) { pr_emerg("msm_shim: gem_submit err=%d\n", ret); msleep(200); }
+	if (ret) { pr_emerg("msm_shim: gem_submit err=%d\n", ret); }
 	submit_cleanup(submit);
 	if (has_ww_ticket)
 		ww_acquire_fini(&submit->ticket);
-	if (ret)
-		msm_gem_submit_free(submit);
+	msm_gem_submit_free(submit);
 out_unlock:
 	if (ret && (out_fence_fd >= 0))
 		put_unused_fd(out_fence_fd);

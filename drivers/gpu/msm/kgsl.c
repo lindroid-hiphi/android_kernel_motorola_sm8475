@@ -5549,8 +5549,7 @@ int kgsl_shim_map_sgt(void *priv, struct sg_table *sgt, size_t len, u64 *gpuaddr
 	if (len >= 65536)
 		pr_emerg("kgsl_map_sgt: len=%zu orig_nents=%u fd=%d\n", len, sgt->orig_nents, fd);
 	ret = kgsl_ioctl_map_user_mem(dev_priv, IOCTL_KGSL_MAP_USER_MEM, &req);
-	if (len >= 65536)
-		pr_emerg("kgsl_map_sgt: done ret=%d gpuaddr=0x%lx\n", ret, req.gpuaddr);
+	pr_emerg("kgsl_map_sgt: len=%zu ret=%d gpuaddr=0x%lx\n", len, ret, req.gpuaddr);
 	__close_fd(current->files, fd);
 	if (!ret)
 		*gpuaddr = req.gpuaddr;
@@ -5563,7 +5562,9 @@ void kgsl_shim_unmap_gpuaddr(void *priv, u64 gpuaddr)
 	struct kgsl_device_private *dev_priv = priv;
 	struct kgsl_sharedmem_free req = { .gpuaddr = gpuaddr };
 
-	if (dev_priv && gpuaddr)
+	if (!dev_priv || !gpuaddr)
+		return;
+	if (current->mm)
 		kgsl_ioctl_sharedmem_free(dev_priv, IOCTL_KGSL_SHAREDMEM_FREE, &req);
 }
 
@@ -5583,7 +5584,7 @@ int kgsl_shim_submit_ibs(void *priv, u32 ctxt_id, const struct kgsl_shim_ib *ibs
 		return -EINVAL;
 
 	trace_this = drm_lindroid_in_container();
-	if (trace_this) { pr_emerg("kgsl_shim: submit_ibs enter ctxt=%u nr_ibs=%u\n", ctxt_id, nr_ibs); msleep(200); }
+	if (trace_this) { pr_emerg("kgsl_shim: submit_ibs enter ctxt=%u nr_ibs=%u\n", ctxt_id, nr_ibs); }
 	device = dev_priv->device;
 	context = kgsl_context_get_owner(dev_priv, ctxt_id);
 	if (!context)
@@ -5612,26 +5613,22 @@ int kgsl_shim_submit_ibs(void *priv, u32 ctxt_id, const struct kgsl_shim_ib *ibs
 	if (trace_this) {
 		pr_emerg("kgsl_shim: queue_cmds ctxt=%u nr_ibs=%u ib0=0x%llx sz=%llu\n",
 			 ctxt_id, nr_ibs, ibs[0].gpuaddr, ibs[0].size);
-		msleep(200);
-	}
+		}
 	ret = device->ftbl->queue_cmds(dev_priv, context, drawobj, 1, &ts);
 	if (ret && ret != -EPROTO) {
 		pr_emerg("kgsl_shim: queue_cmds failed ret=%d\n", ret);
-		msleep(200);
-		kgsl_drawobj_destroy(drawobj[0]);
+			kgsl_drawobj_destroy(drawobj[0]);
 		kgsl_context_put(context);
 		return ret;
 	}
 	if (trace_this) {
 		pr_emerg("kgsl_shim: waittimestamp ctxt=%u ts=%u\n", ctxt_id, ts);
-		msleep(200);
-	}
+		}
 	if (device->ftbl->waittimestamp)
 		device->ftbl->waittimestamp(device, context, ts, 200);
 	if (trace_this) {
 		pr_emerg("kgsl_shim: submit done ctxt=%u ts=%u\n", ctxt_id, ts);
-		msleep(200);
-	}
+		}
 
 	kgsl_context_put(context);
 	return 0;
@@ -5656,8 +5653,9 @@ void kgsl_shim_get_va_range(void *priv, u64 *va_start, u64 *va_size)
 		return;
 	pt = dev_priv->process_priv->pagetable;
 	if (pt->svm_end > pt->svm_start + SZ_1G) {
-		if (va_start) *va_start = pt->svm_start;
-		if (va_size) *va_size = pt->svm_end - pt->svm_start;
+		u64 lo = max_t(u64, pt->svm_start, 0x10000000ULL);
+		if (va_start) *va_start = lo;
+		if (va_size) *va_size = pt->svm_end - lo;
 	} else {
 		if (va_start) *va_start = pt->va_start;
 		if (va_size) *va_size = pt->va_end - pt->va_start;
@@ -5718,14 +5716,22 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 		return ret;
 	}
 
-	mapped_sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
-	if (IS_ERR_OR_NULL(mapped_sgt)) {
-		ret = mapped_sgt ? PTR_ERR(mapped_sgt) : -ENOMEM;
+	mapped_sgt = kzalloc(sizeof(*mapped_sgt), GFP_KERNEL);
+	if (!mapped_sgt || sg_alloc_table(mapped_sgt, sgt->orig_nents, GFP_KERNEL)) {
+		kfree(mapped_sgt);
 		dma_buf_detach(dmabuf, attach);
 		kfree(metadata);
 		dma_buf_put(dmabuf);
 		kfree(entry);
-		return ret;
+		return -ENOMEM;
+	}
+	{
+		struct scatterlist *s, *d = mapped_sgt->sgl;
+		int k;
+		for_each_sg(sgt->sgl, s, sgt->orig_nents, k) {
+			sg_set_page(d, sg_page(s), s->length, s->offset);
+			d = sg_next(d);
+		}
 	}
 
 	metadata->dmabuf = dmabuf;
@@ -5778,7 +5784,6 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 		return id;
 	}
 	entry->id = id;
-	kgsl_memfree_purge(private->pagetable, req_gpuaddr, len);
 	kgsl_mem_entry_commit_process(entry);
 	kgsl_mem_entry_put(entry);
 	return 0;

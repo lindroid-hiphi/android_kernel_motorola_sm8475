@@ -10,6 +10,7 @@
 
 #include "msm_drv.h"
 #include "msm_gem.h"
+extern struct msm_drm_private *msm_kgsl_shim_get_priv(void);
 
 struct sg_table *msm_gem_prime_get_sg_table(struct drm_gem_object *obj)
 {
@@ -25,7 +26,7 @@ struct sg_table *msm_gem_prime_get_sg_table(struct drm_gem_object *obj)
 			return ERR_CAST(p);
 	}
 
-	return drm_prime_pages_to_sg(obj->dev, msm_obj->pages, npages);
+	return drm_prime_pages_to_sg(msm_kgsl_shim_get_priv() ? msm_kgsl_shim_get_priv()->dev : obj->dev, msm_obj->pages, npages);
 }
 
 void *msm_gem_prime_vmap(struct drm_gem_object *obj)

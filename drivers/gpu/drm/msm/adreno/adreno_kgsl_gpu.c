@@ -98,6 +98,8 @@ static int kgsl_shim_mmu_map(struct msm_mmu *mmu, uint64_t iova,
 	u64 gpuaddr = 0;
 	int ret;
 
+	if (kgsl_shim_aspace_gpuaddr(mmu, iova) == iova)
+		return 0;
 	ret = kgsl_backend->map_sgt(kmmu->kgsl_priv, sgt, len, &gpuaddr);
 	if (!ret) {
 		me = kmalloc(sizeof(*me), GFP_KERNEL);
@@ -203,12 +205,8 @@ struct msm_gem_address_space *kgsl_shim_create_ctx_aspace(struct msm_gpu *gpu, v
 	spin_lock_init(&kmmu->lock);
 	INIT_LIST_HEAD(&kmmu->maps);
 	msm_mmu_init(&kmmu->base, &gpu->pdev->dev, &kgsl_shim_mmu_funcs, MSM_MMU_IOMMU);
-	{
-		u64 vs = 0x10000000ULL, vsz = 0x100000000ULL;
-		if (kgsl_backend && kgsl_backend->get_va_range)
-			kgsl_backend->get_va_range(ctx_priv, &vs, &vsz);
-		aspace = msm_gem_address_space_create(&kmmu->base, "kgsl-ctx-aspace", vs, vsz);
-	}
+	aspace = msm_gem_address_space_create(&kmmu->base, "kgsl-ctx-aspace",
+					  0x10000000ULL, 0x100000000ULL);
 	if (IS_ERR_OR_NULL(aspace)) {
 		kfree(kmmu);
 		return NULL;
@@ -293,8 +291,7 @@ static void adreno_kgsl_submit(struct msm_gpu *gpu, struct msm_gem_submit *submi
 
 	if (trace_ag) {
 		pr_emerg("adreno_kgsl: 1 submit enter nr_cmds=%u\n", submit->nr_cmds);
-		msleep(200);
-	}
+		}
 
 	if (!kgpu->kgsl_priv || !submit->nr_cmds)
 		goto complete;
@@ -347,27 +344,25 @@ static void adreno_kgsl_submit(struct msm_gpu *gpu, struct msm_gem_submit *submi
 			sub_priv = kgpu->kgsl_priv;
 		if (trace_ag) {
 			pr_emerg("adreno_kgsl: 2 calling submit_ibs ncmds=%u ctxt=%u\n", ncmds, ctxt_id);
-			msleep(200);
-		}
+				}
 		if (ncmds)
 			kgsl_backend->submit_ibs(sub_priv, ctxt_id, ibs, ncmds, KGSL_CMDBATCH_END_OF_FRAME);
 		if (trace_ag) {
-			pr_emerg("adreno_kgsl: 3 after submit_ibs\n");
-			msleep(200);
-		}
+			pr_emerg("adreno_kgsl: 3 after submit_ibs\n"); msleep(200);
+				}
 	}
 	kfree(ibs);
 
 complete:
-	submit->ring->memptrs->fence = submit->seqno;
-	msm_update_fence(submit->ring->fctx, submit->fence->seqno);
+	if (submit->ring->memptrs)
+		submit->ring->memptrs->fence = submit->seqno;
+	if (submit->fence)
+		msm_update_fence(submit->ring->fctx, submit->fence->seqno);
 	list_del_init(&submit->node);
 	for (i = 0; i < submit->nr_bos; i++) {
 		struct msm_gem_object *msm_obj = submit->bos[i].obj;
-		if (msm_obj) {
+		if (msm_obj)
 			msm_gem_active_put(&msm_obj->base);
-			drm_gem_object_put(&msm_obj->base);
-		}
 	}
 }
 
@@ -453,6 +448,10 @@ struct msm_gpu *adreno_kgsl_gpu_create(struct drm_device *drm, struct platform_d
 	kgpu->base.nr_rings = 1;
 	INIT_LIST_HEAD(&kgpu->base.active_list);
 	spin_lock_init(&kgpu->base.perf_lock);
+	{
+		extern void msm_gpu_init_works(struct msm_gpu *gpu);
+		msm_gpu_init_works(&kgpu->base);
+	}
 
 	kmmu = kzalloc(sizeof(*kmmu), GFP_KERNEL);
 	if (!kmmu) {

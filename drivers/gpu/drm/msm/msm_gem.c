@@ -102,15 +102,25 @@ static struct page **get_pages(struct drm_gem_object *obj)
 {
 	struct msm_gem_object *msm_obj = to_msm_bo(obj);
 
-	if (!msm_obj->pages) {
-		struct drm_device *dev = obj->dev;
+	if (!msm_obj->pages || !msm_obj->sgt) {
+		struct msm_drm_private *spriv = msm_kgsl_shim_get_priv();
+		struct drm_device *orig_dev = obj->dev;
+		struct drm_device *dev;
 		struct page **p;
 		int npages = obj->size >> PAGE_SHIFT;
 
-		if (use_pages(obj))
+		if (spriv && spriv->dev)
+			obj->dev = spriv->dev;
+		dev = obj->dev;
+
+		if (msm_obj->pages) {
+			p = msm_obj->pages;
+		} else if (use_pages(obj)) {
 			p = drm_gem_get_pages(obj);
-		else
+		} else {
 			p = get_pages_vram(obj, npages);
+		}
+		obj->dev = orig_dev;
 
 		if (IS_ERR(p)) {
 			DRM_DEV_ERROR(dev->dev, "could not get pages: %ld\n",
@@ -120,7 +130,7 @@ static struct page **get_pages(struct drm_gem_object *obj)
 
 		msm_obj->pages = p;
 
-		msm_obj->sgt = drm_prime_pages_to_sg(obj->dev, p, npages);
+		msm_obj->sgt = drm_prime_pages_to_sg(dev, p, npages);
 		if (IS_ERR(msm_obj->sgt)) {
 			void *ptr = ERR_CAST(msm_obj->sgt);
 
@@ -1114,7 +1124,7 @@ static struct drm_gem_object *_msm_gem_new(struct drm_device *dev,
 		 * See comments above new_inode() why this is required _and_
 		 * expected if you're going to pin these pages.
 		 */
-		mapping_set_gfp_mask(obj->filp->f_mapping, GFP_HIGHUSER);
+		mapping_set_gfp_mask(obj->filp->f_mapping, GFP_KERNEL);
 	}
 
 	mutex_lock(&priv->mm_lock);

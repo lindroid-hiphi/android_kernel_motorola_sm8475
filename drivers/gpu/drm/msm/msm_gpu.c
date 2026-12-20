@@ -527,7 +527,7 @@ static void recover_worker(struct work_struct *work)
 			struct msm_ringbuffer *ring = gpu->rb[i];
 
 			list_for_each_entry(submit, &ring->submits, node)
-				if (drm_lindroid_in_container()) { pr_emerg("msm_gpu: 2 before funcs->submit\n"); msleep(200); }
+				if (drm_lindroid_in_container()) { pr_emerg("msm_gpu: 2 before funcs->submit\n"); }
 	gpu->funcs->submit(gpu, submit);
 		}
 	}
@@ -700,7 +700,7 @@ static void retire_submit(struct msm_gpu *gpu, struct msm_ringbuffer *ring,
 	trace_msm_gpu_submit_retired(submit, elapsed, clock,
 		stats->alwayson_start, stats->alwayson_end);
 
-	if (drm_lindroid_in_container()) { pr_emerg("msm_gpu: 1 before bo loop nr_bos=%u\n", submit->nr_bos); msleep(200); }
+	if (drm_lindroid_in_container()) { pr_emerg("msm_gpu: 1 before bo loop nr_bos=%u\n", submit->nr_bos); }
 	for (i = 0; i < submit->nr_bos; i++) {
 		struct msm_gem_object *msm_obj = submit->bos[i].obj;
 
@@ -745,6 +745,13 @@ static void retire_worker(struct work_struct *work)
 	mutex_lock(&dev->struct_mutex);
 	retire_submits(gpu);
 	mutex_unlock(&dev->struct_mutex);
+}
+
+void msm_gpu_init_works(struct msm_gpu *gpu)
+{
+	INIT_WORK(&gpu->retire_work, retire_worker);
+	INIT_WORK(&gpu->recover_work, recover_worker);
+	timer_setup(&gpu->hangcheck_timer, hangcheck_handler, 0);
 }
 
 /* call from irq handler to schedule work to retire bo's */

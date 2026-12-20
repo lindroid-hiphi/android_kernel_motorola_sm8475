@@ -1,3 +1,4 @@
+#include <linux/atomic.h>
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * Copyright (C) 2016 Red Hat
@@ -82,8 +83,6 @@ msm_gem_map_vma(struct msm_gem_address_space *aspace,
 	if (vma->mapped)
 		return 0;
 
-	vma->mapped = true;
-
 	if (aspace && aspace->mmu) {
 		extern u64 kgsl_shim_aspace_gpuaddr(struct msm_mmu *mmu, u64 iova);
 		ret = aspace->mmu->funcs->map(aspace->mmu, vma->iova, sgt,
@@ -92,7 +91,10 @@ msm_gem_map_vma(struct msm_gem_address_space *aspace,
 			u64 real_gpuaddr = kgsl_shim_aspace_gpuaddr(aspace->mmu, vma->iova);
 			if (real_gpuaddr)
 				vma->iova = real_gpuaddr;
+			vma->mapped = true;
 		}
+	} else {
+		vma->mapped = true;
 	}
 
 	if (ret) {
@@ -110,10 +112,7 @@ void msm_gem_close_vma(struct msm_gem_address_space *aspace,
 	if (WARN_ON(vma->inuse > 0 || vma->mapped))
 		return;
 
-	spin_lock(&aspace->lock);
-	if (vma->iova)
-		drm_mm_remove_node(&vma->node);
-	spin_unlock(&aspace->lock);
+	/* vma->iova allocated via atomic counter when shimmed */
 
 	vma->iova = 0;
 
@@ -121,24 +120,25 @@ void msm_gem_close_vma(struct msm_gem_address_space *aspace,
 }
 
 /* Initialize a new vma and allocate an iova for it */
+static atomic64_t shim_dummy_iova = ATOMIC64_INIT(0x10000000ULL);
+
 int msm_gem_init_vma(struct msm_gem_address_space *aspace,
 		struct msm_gem_vma *vma, int npages,
 		u64 range_start, u64 range_end)
 {
-	int ret;
+	u64 bytes = (u64)max(npages, 1) << PAGE_SHIFT;
+	u64 next;
 
 	if (WARN_ON(vma->iova))
 		return -EBUSY;
 
-	spin_lock(&aspace->lock);
-	ret = drm_mm_insert_node_in_range(&aspace->mm, &vma->node, npages, 0,
-		0, range_start, range_end, 0);
-	spin_unlock(&aspace->lock);
+	next = atomic64_fetch_add(bytes, &shim_dummy_iova);
+	if (next + bytes >= 0x3f00000000ULL) {
+		atomic64_set(&shim_dummy_iova, 0x10000000ULL + bytes);
+		next = 0x10000000ULL;
+	}
 
-	if (ret)
-		return ret;
-
-	vma->iova = vma->node.start << PAGE_SHIFT;
+	vma->iova = next;
 	vma->mapped = false;
 
 	kref_get(&aspace->kref);

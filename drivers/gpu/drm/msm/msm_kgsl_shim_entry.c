@@ -1,3 +1,4 @@
+#include <linux/delay.h>
 // SPDX-License-Identifier: GPL-2.0-only
 #include <linux/module.h>
 #include <linux/msm_kgsl_shim.h>
@@ -27,12 +28,86 @@ struct shim_ext_bo_map {
 	u64 gpuaddr;
 };
 
+struct shim_proc_ctx {
+	struct list_head node;
+	pid_t tgid;
+	struct kref ref;
+	void *kgsl_priv;
+	struct msm_gem_address_space *aspace;
+};
+
+static DEFINE_MUTEX(shim_proc_lock);
+static LIST_HEAD(shim_proc_list);
+
 struct shim_ctx_wrap {
 	struct msm_file_private fpriv;
+	struct shim_proc_ctx *proc;
 	void *kgsl_priv;
 	struct mutex ext_lock;
 	struct list_head ext_maps;
 };
+
+static struct shim_proc_ctx *shim_get_proc_ctx(struct msm_drm_private *p,
+					       const struct kgsl_shim_backend_ops *be)
+{
+	struct shim_proc_ctx *pc;
+	pid_t tgid = task_tgid_nr(current);
+
+	mutex_lock(&shim_proc_lock);
+	list_for_each_entry(pc, &shim_proc_list, node) {
+		if (pc->tgid == tgid) {
+			kref_get(&pc->ref);
+			mutex_unlock(&shim_proc_lock);
+			return pc;
+		}
+	}
+	pc = kzalloc(sizeof(*pc), GFP_KERNEL);
+	if (!pc) {
+		mutex_unlock(&shim_proc_lock);
+		return ERR_PTR(-ENOMEM);
+	}
+	pc->tgid = tgid;
+	kref_init(&pc->ref);
+	if (be && be->open_priv) {
+		pc->kgsl_priv = be->open_priv();
+		if (IS_ERR(pc->kgsl_priv)) {
+			int err = PTR_ERR(pc->kgsl_priv);
+			kfree(pc);
+			mutex_unlock(&shim_proc_lock);
+			return ERR_PTR(err);
+		}
+	}
+	pc->aspace = pc->kgsl_priv ? kgsl_shim_create_ctx_aspace(p->gpu, pc->kgsl_priv) : NULL;
+	if (!pc->aspace)
+		pc->aspace = msm_gpu_create_private_address_space(p->gpu, current);
+	list_add(&pc->node, &shim_proc_list);
+	mutex_unlock(&shim_proc_lock);
+	return pc;
+}
+
+static void shim_proc_ctx_release(struct kref *kref)
+{
+	struct shim_proc_ctx *pc = container_of(kref, struct shim_proc_ctx, ref);
+	const struct kgsl_shim_backend_ops *be = kgsl_shim_get_backend();
+
+	list_del(&pc->node);
+	if (pc->aspace) {
+		msm_gem_address_space_put(pc->aspace);
+		pc->aspace = NULL;
+	} else if (pc->kgsl_priv && be && be->close_priv) {
+		be->close_priv(pc->kgsl_priv);
+	}
+	kfree(pc);
+}
+
+static void shim_put_proc_ctx(struct shim_proc_ctx *pc)
+{
+	if (!pc)
+		return;
+	mutex_lock(&shim_proc_lock);
+	kref_put(&pc->ref, shim_proc_ctx_release);
+	mutex_unlock(&shim_proc_lock);
+}
 
 static DEFINE_MUTEX(shim_init_lock);
 static struct msm_drm_private *shim_priv;
@@ -109,13 +184,13 @@ static int shim_open(struct drm_device *dev, struct drm_file *file, void **ctx_o
 	if (!wrap)
 		return -ENOMEM;
 
-	if (be && be->open_priv) {
-		cpriv = be->open_priv();
-		if (IS_ERR(cpriv)) {
-			kfree(wrap);
-			return PTR_ERR(cpriv);
-		}
+	wrap->proc = shim_get_proc_ctx(p, be);
+	if (IS_ERR(wrap->proc)) {
+		int err = PTR_ERR(wrap->proc);
+		kfree(wrap);
+		return err;
 	}
+	cpriv = wrap->proc->kgsl_priv;
 	wrap->kgsl_priv = cpriv;
 	mutex_init(&wrap->ext_lock);
 	INIT_LIST_HEAD(&wrap->ext_maps);
@@ -123,9 +198,7 @@ static int shim_open(struct drm_device *dev, struct drm_file *file, void **ctx_o
 	ctx = &wrap->fpriv;
 	kref_init(&ctx->ref);
 	msm_submitqueue_init(shim_dev, ctx);
-	ctx->aspace = cpriv ? kgsl_shim_create_ctx_aspace(p->gpu, cpriv) : NULL;
-	if (!ctx->aspace)
-		ctx->aspace = msm_gpu_create_private_address_space(p->gpu, current);
+	ctx->aspace = wrap->proc->aspace ? msm_gem_address_space_get(wrap->proc->aspace) : NULL;
 	ctx->seqno = adreno_kgsl_create_file_ctxt(p->gpu, cpriv);
 
 	pr_emerg("shim: open pid=%d wrap=%p cpriv=%p aspace=%p ctxt=%u\n", current->pid, wrap, cpriv, ctx->aspace, ctx->seqno);
@@ -161,9 +234,10 @@ static void shim_postclose(struct drm_device *dev, struct drm_file *file, void *
 	if (ctx->aspace) {
 		msm_gem_address_space_put(ctx->aspace);
 		ctx->aspace = NULL;
-	} else if (wrap->kgsl_priv && be && be->close_priv) {
-		be->close_priv(wrap->kgsl_priv);
 	}
+	if (shim_priv && shim_priv->wq)
+		flush_workqueue(shim_priv->wq);
+	shim_put_proc_ctx(wrap->proc);
 	kfree(wrap);
 }
 
@@ -217,64 +291,33 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 			ret = 0;
 			break;
 		case MSM_INFO_GET_IOVA: {
+			static DEFINE_MUTEX(get_iova_lock);
 			u64 gaddr = 0;
+			int step = 1;
 
+			mutex_lock(&get_iova_lock);
 			ret = msm_gem_get_iova(obj, ctx->aspace, &args->value);
 			if (!ret) {
+				step = 2;
 				gaddr = kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value);
 				if (!gaddr) {
+					step = 3;
 					ret = msm_gem_get_and_pin_iova(obj, ctx->aspace, &args->value);
-					if (!ret)
+					if (!ret) {
+						step = 4;
 						gaddr = kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value);
+					}
 				}
 				if (gaddr)
 					args->value = gaddr;
+				else if (!ret)
+					ret = -EINVAL;
 			}
-			break;
-		}
-		case MSM_INFO_SET_IOVA: {
-			struct sg_table *sgt = NULL;
-			bool owned_sgt = false;
-			if (!args->value || !ctx->aspace || !ctx->aspace->mmu) {
-				ret = -EINVAL;
-				break;
-			}
-			if (kgsl_shim_aspace_gpuaddr(ctx->aspace->mmu, args->value) == args->value) {
-				ret = 0;
-				break;
-			}
-			mutex_lock(&msm_obj->lock);
-			if (msm_obj->sgt && obj->import_attach) {
-				sgt = msm_obj->sgt;
-			} else {
-				struct page **pages = msm_gem_get_pages(obj);
-				sgt = IS_ERR(pages) ? ERR_CAST(pages) : msm_gem_prime_get_sg_table(obj);
-				owned_sgt = !IS_ERR(sgt);
-			}
-			mutex_unlock(&msm_obj->lock);
-			if (IS_ERR(sgt)) {
-				ret = PTR_ERR(sgt);
-				break;
-			}
-			ret = kgsl_shim_map_fixed_iova(ctx->aspace->mmu, sgt, obj->size, args->value);
-			if (!ret) {
-				u64 tmp_iova = 0;
-				struct msm_gem_vma *vma;
-				msm_gem_get_iova(obj, ctx->aspace, &tmp_iova);
-				mutex_lock(&msm_obj->lock);
-				list_for_each_entry(vma, &msm_obj->vmas, list) {
-					if (vma->aspace == ctx->aspace) {
-						vma->iova = args->value;
-						vma->inuse = 1;
-						vma->mapped = true;
-						break;
-					}
-				}
-				mutex_unlock(&msm_obj->lock);
-			}
-			if (owned_sgt) {
-				sg_free_table(sgt);
-				kfree(sgt);
+			mutex_unlock(&get_iova_lock);
+			if (ret || !args->value) {
+				pr_emerg("msm_shim: GET_IOVA fail step=%d obj=%p size=%zu flags=0x%x imp=%p filp=%p ret=%d val=0x%llx\n",
+					 step, obj, obj->size, msm_obj->flags, obj->import_attach, obj->filp, ret, args->value);
+				msleep(200);
 			}
 			break;
 		}
@@ -447,6 +490,7 @@ static struct drm_gem_object *shim_prime_import(struct drm_device *dev,
 
 	obj = msm_gem_prime_import_sg_table(shim_dev, attach, sgt);
 	if (IS_ERR(obj)) {
+		pr_emerg("shim_prime_import: import_sg_table failed ret=%ld size=%zu\n", PTR_ERR(obj), dma_buf->size);
 		dma_buf_unmap_attachment(attach, sgt, DMA_BIDIRECTIONAL);
 		dma_buf_detach(dma_buf, attach);
 		dma_buf_put(dma_buf);
