@@ -402,15 +402,62 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 				args->len = len;
 			}
 			break;
-		case 0x05: /* MSM_INFO_SET_METADATA */
-		case 0x06: /* MSM_INFO_GET_METADATA */
-		case 0x07:
+		case MSM_INFO_SET_IOVA: {
+			struct page **pgs;
+			if (!args->value || !ctx->aspace || !ctx->aspace->mmu) {
+				ret = -EINVAL;
+				break;
+			}
+			pgs = msm_gem_get_pages(obj);
+			mutex_lock(&msm_obj->lock);
+			{
+				struct msm_gem_vma *vma;
+				list_for_each_entry(vma, &msm_obj->vmas, list) {
+					if (vma->aspace == ctx->aspace && vma->mapped && vma->iova == args->value) {
+						mutex_unlock(&msm_obj->lock);
+						ret = 0;
+						goto out_put_obj;
+					}
+				}
+			}
+			if (IS_ERR(pgs) || !msm_obj->sgt) {
+				mutex_unlock(&msm_obj->lock);
+				ret = IS_ERR(pgs) ? PTR_ERR(pgs) : -EINVAL;
+				break;
+			}
+			ret = kgsl_shim_map_fixed_iova(ctx->aspace->mmu, msm_obj->sgt, obj->size, args->value);
+			if (!ret) {
+				struct msm_gem_vma *vma, *found = NULL;
+				list_for_each_entry(vma, &msm_obj->vmas, list) {
+					if (vma->aspace == ctx->aspace) {
+						found = vma;
+						break;
+					}
+				}
+				if (!found) {
+					found = kzalloc(sizeof(*found), GFP_KERNEL);
+					if (found) {
+						found->aspace = ctx->aspace;
+						list_add_tail(&found->list, &msm_obj->vmas);
+					}
+				}
+				if (found) {
+					found->iova = args->value;
+					found->mapped = true;
+				}
+			}
+			mutex_unlock(&msm_obj->lock);
+			break;
+		}
+		case 0x06: /* MSM_INFO_SET_METADATA */
+		case 0x07: /* MSM_INFO_GET_METADATA */
 			ret = 0;
 			break;
 		default:
 			ret = -EINVAL;
 			break;
 		}
+out_put_obj:
 		drm_gem_object_put(obj);
 		break;
 	}

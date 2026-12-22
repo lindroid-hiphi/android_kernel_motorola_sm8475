@@ -256,12 +256,6 @@ static int adreno_kgsl_get_param(struct msm_gpu *gpu, uint32_t param, uint64_t *
 	case MSM_PARAM_PP_PGTABLE:
 		*value = 1;
 		return 0;
-	case MSM_PARAM_FAULTS: {
-		u32 flt = 0;
-		kgsl_backend->get_hwinfo(kgpu->kgsl_priv, NULL, NULL, NULL, NULL, NULL, &flt);
-		*value = flt;
-		return 0;
-	}
 	case MSM_PARAM_VA_START: {
 		u64 vs = 0, vsz = 0;
 		if (!kgsl_backend->get_va_range)
@@ -276,6 +270,12 @@ static int adreno_kgsl_get_param(struct msm_gpu *gpu, uint32_t param, uint64_t *
 			return -EINVAL;
 		kgsl_backend->get_va_range(kgpu->kgsl_priv, &vs, &vsz);
 		*value = vsz;
+		return 0;
+	}
+	case MSM_PARAM_FAULTS: {
+		u32 flt = 0;
+		kgsl_backend->get_hwinfo(kgpu->kgsl_priv, NULL, NULL, NULL, NULL, NULL, &flt);
+		*value = flt;
 		return 0;
 	}
 	default:

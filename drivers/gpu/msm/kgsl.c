@@ -5717,10 +5717,17 @@ void kgsl_shim_get_va_range(void *priv, u64 *va_start, u64 *va_size)
 	if (!dev_priv || !dev_priv->process_priv || !dev_priv->process_priv->pagetable)
 		return;
 	pt = dev_priv->process_priv->pagetable;
-	if (va_start)
-		*va_start = pt->va_start;
-	if (va_size)
-		*va_size = pt->va_end - pt->va_start;
+	if (pt->svm_end > pt->svm_start + SZ_1G) {
+		if (va_start)
+			*va_start = pt->svm_start;
+		if (va_size)
+			*va_size = pt->svm_end - pt->svm_start;
+	} else {
+		if (va_start)
+			*va_start = pt->va_start;
+		if (va_size)
+			*va_size = pt->va_end - pt->va_start;
+	}
 }
 
 int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_gpuaddr)
@@ -5816,6 +5823,7 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 		}
 	}
 
+	entry->memdesc.pagetable = private->pagetable;
 	entry->memdesc.gpuaddr = req_gpuaddr;
 	ret = kgsl_mmu_map(private->pagetable, &entry->memdesc);
 	if (ret) {

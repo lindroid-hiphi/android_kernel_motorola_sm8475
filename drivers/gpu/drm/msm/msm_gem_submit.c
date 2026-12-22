@@ -25,6 +25,8 @@ extern bool drm_lindroid_in_container(void);
 #include "msm_gem.h"
 #include "msm_gpu_trace.h"
 
+extern u64 kgsl_shim_aspace_gpuaddr(struct msm_mmu *mmu, u64 iova);
+
 /*
  * Cmdstream submission:
  */
@@ -273,6 +275,12 @@ static int submit_pin_objects(struct msm_gem_submit *submit)
 		if (ret)
 			break;
 
+		if (submit->aspace && submit->aspace->mmu) {
+			u64 gaddr = kgsl_shim_aspace_gpuaddr(submit->aspace->mmu, iova);
+			if (gaddr)
+				iova = gaddr;
+		}
+
 		submit->bos[i].flags |= BO_PINNED;
 
 		if (iova == submit->bos[i].iova) {
@@ -384,6 +392,7 @@ static int submit_reloc(struct msm_gem_submit *submit, struct msm_gem_object *ob
 	}
 
 out:
+	wmb();
 	msm_gem_put_vaddr(&obj->base);
 
 	return ret;
