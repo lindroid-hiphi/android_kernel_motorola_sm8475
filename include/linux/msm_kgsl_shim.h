@@ -48,6 +48,7 @@ struct kgsl_shim_backend_ops {
 	void (*get_va_range)(void *priv, u64 *va_start, u64 *va_size);
 	void (*unmap_gpuaddr)(void *priv, u64 gpuaddr);
 	int (*submit_ibs)(void *priv, u32 ctxt_id, const struct kgsl_shim_ib *ibs, u32 nr_ibs, u32 flags);
+	unsigned long (*get_gpu_busy)(void *priv);
 };
 
 void kgsl_shim_register_backend(const struct kgsl_shim_backend_ops *ops);

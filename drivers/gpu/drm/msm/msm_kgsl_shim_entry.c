@@ -7,6 +7,7 @@ extern int lindroid_debug_log;
 #include <linux/module.h>
 #include <linux/msm_kgsl_shim.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
@@ -15,6 +16,7 @@ extern int lindroid_debug_log;
 #include "msm_drv.h"
 #include "msm_gem.h"
 #include "msm_gpu.h"
+#include "msm_mmu.h"
 
 extern struct msm_gpu *adreno_kgsl_gpu_create(struct drm_device *drm,
 					      struct platform_device *pdev);
@@ -41,15 +43,44 @@ struct shim_proc_ctx {
 };
 
 static DEFINE_MUTEX(shim_proc_lock);
+
+struct shim_bo_meta {
+	struct list_head node;
+	struct drm_gem_object *obj;
+	void *data;
+	size_t size;
+};
+static DEFINE_MUTEX(shim_meta_lock);
+static LIST_HEAD(shim_meta_list);
 static LIST_HEAD(shim_proc_list);
 
 struct shim_ctx_wrap {
 	struct msm_file_private fpriv;
+	struct list_head file_node;
+	struct drm_file *file;
 	struct shim_proc_ctx *proc;
 	void *kgsl_priv;
 	struct mutex ext_lock;
 	struct list_head ext_maps;
 };
+
+static DEFINE_SPINLOCK(shim_file_lock);
+static LIST_HEAD(shim_file_list);
+
+static void shim_put_proc_ctx(struct shim_proc_ctx *pc);
+
+static void shim_ctx_wrap_release(struct kref *kref)
+{
+	struct msm_file_private *ctx = container_of(kref, struct msm_file_private, ref);
+	struct shim_ctx_wrap *wrap = container_of(ctx, struct shim_ctx_wrap, fpriv);
+
+	if (ctx->aspace) {
+		msm_gem_address_space_put(ctx->aspace);
+		ctx->aspace = NULL;
+	}
+	shim_put_proc_ctx(wrap->proc);
+	kfree(wrap);
+}
 
 static struct shim_proc_ctx *shim_get_proc_ctx(struct msm_drm_private *p,
 					       const struct kgsl_shim_backend_ops *be)
@@ -205,6 +236,10 @@ static int shim_open(struct drm_device *dev, struct drm_file *file, void **ctx_o
 	ctx->aspace = wrap->proc->aspace ? msm_gem_address_space_get(wrap->proc->aspace) : NULL;
 	ctx->seqno = adreno_kgsl_create_file_ctxt(p->gpu, cpriv);
 
+	wrap->file = file;
+	spin_lock(&shim_file_lock);
+	list_add(&wrap->file_node, &shim_file_list);
+	spin_unlock(&shim_file_lock);
 	LINDROID_LOG("shim: open pid=%d wrap=%p cpriv=%p aspace=%p ctxt=%u\n", current->pid, wrap, cpriv, ctx->aspace, ctx->seqno);
 	*ctx_out = wrap;
 	return 0;
@@ -219,6 +254,9 @@ static void shim_postclose(struct drm_device *dev, struct drm_file *file, void *
 
 	if (!wrap || !shim_priv)
 		return;
+	spin_lock(&shim_file_lock);
+	list_del_init(&wrap->file_node);
+	spin_unlock(&shim_file_lock);
 	LINDROID_LOG("shim: postclose pid=%d wrap=%p cpriv=%p\n", current->pid, wrap, wrap->kgsl_priv);
 
 	ctx = &wrap->fpriv;
@@ -235,12 +273,7 @@ static void shim_postclose(struct drm_device *dev, struct drm_file *file, void *
 	if (ctx->seqno)
 		adreno_kgsl_destroy_file_ctxt(shim_priv->gpu, wrap->kgsl_priv, ctx->seqno);
 	msm_submitqueue_close(ctx);
-	if (ctx->aspace) {
-		msm_gem_address_space_put(ctx->aspace);
-		ctx->aspace = NULL;
-	}
-	shim_put_proc_ctx(wrap->proc);
-	kfree(wrap);
+	kref_put(&ctx->ref, shim_ctx_wrap_release);
 }
 
 static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_ptr,
@@ -250,11 +283,28 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	void *saved_fpriv;
 	long ret = -EINVAL;
 
-	if (!p || !ctx_ptr || !shim_dev)
+	struct shim_ctx_wrap *wrap = NULL, *iter;
+	struct msm_file_private *fctx = NULL;
+
+	if (!p || !shim_dev)
+		return -ENODEV;
+
+	spin_lock(&shim_file_lock);
+	list_for_each_entry(iter, &shim_file_list, file_node) {
+		if (iter->file == file) {
+			if (kref_get_unless_zero(&iter->fpriv.ref)) {
+				wrap = iter;
+				fctx = &iter->fpriv;
+			}
+			break;
+		}
+	}
+	spin_unlock(&shim_file_lock);
+	if (!fctx)
 		return -ENODEV;
 
 	saved_fpriv = file->driver_priv;
-	file->driver_priv = ctx_ptr;
+	file->driver_priv = fctx;
 
 	switch (nr) {
 	case DRM_MSM_GET_PARAM: {
@@ -298,6 +348,11 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 			int step = 1;
 
 			mutex_lock(&get_iova_lock);
+			if (!ctx->aspace || !ctx->aspace->mmu) {
+				ret = -ENODEV;
+				mutex_unlock(&get_iova_lock);
+				break;
+			}
 			ret = msm_gem_get_iova(obj, ctx->aspace, &args->value);
 			if (!ret) {
 				step = 2;
@@ -347,8 +402,9 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 				args->len = len;
 			}
 			break;
-		case 0x06: /* MSM_INFO_SET_METADATA */
-		case 0x07: /* MSM_INFO_GET_METADATA */
+		case 0x05: /* MSM_INFO_SET_METADATA */
+		case 0x06: /* MSM_INFO_GET_METADATA */
+		case 0x07:
 			ret = 0;
 			break;
 		default:
@@ -383,7 +439,7 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	case DRM_MSM_WAIT_FENCE: {
 		struct drm_msm_wait_fence *args = data;
 		ktime_t t = ktime_set(args->timeout.tv_sec, args->timeout.tv_nsec);
-		struct msm_gpu_submitqueue *q = msm_submitqueue_get(ctx_ptr, args->queueid);
+		struct msm_gpu_submitqueue *q = msm_submitqueue_get(fctx, args->queueid);
 
 		ret = q ? msm_wait_fence(p->gpu->rb[q->prio]->fctx, args->fence, &t, true) : -ENOENT;
 		if (q)
@@ -413,14 +469,14 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	}
 	case DRM_MSM_SUBMITQUEUE_NEW: {
 		struct drm_msm_submitqueue *args = data;
-		ret = msm_submitqueue_create(shim_dev, ctx_ptr, args->prio, args->flags, &args->id);
+		ret = msm_submitqueue_create(shim_dev, fctx, args->prio, args->flags, &args->id);
 		break;
 	}
 	case DRM_MSM_SUBMITQUEUE_CLOSE:
-		ret = msm_submitqueue_remove(ctx_ptr, *(u32 *)data);
+		ret = msm_submitqueue_remove(fctx, *(u32 *)data);
 		break;
 	case DRM_MSM_SUBMITQUEUE_QUERY:
-		ret = msm_submitqueue_query(shim_dev, ctx_ptr, data);
+		ret = msm_submitqueue_query(shim_dev, fctx, data);
 		break;
 	default:
 		ret = -EINVAL;
@@ -428,6 +484,7 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	}
 
 	file->driver_priv = saved_fpriv;
+	kref_put(&fctx->ref, shim_ctx_wrap_release);
 	return ret;
 }
 
@@ -447,6 +504,19 @@ static void shim_gem_free(struct drm_gem_object *obj)
 			if (!list_empty(&mobj->vmas) &&
 			    list_first_entry(&mobj->vmas, struct msm_gem_vma, list) == vma)
 				break;
+		}
+		{
+			struct shim_bo_meta *m, *tmp;
+			mutex_lock(&shim_meta_lock);
+			list_for_each_entry_safe(m, tmp, &shim_meta_list, node) {
+				if (m->obj == obj) {
+					list_del(&m->node);
+					kfree(m->data);
+					kfree(m);
+					break;
+				}
+			}
+			mutex_unlock(&shim_meta_lock);
 		}
 		msm_gem_free_object(obj);
 		return;

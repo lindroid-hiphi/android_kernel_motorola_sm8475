@@ -3374,6 +3374,7 @@ static int kgsl_setup_dma_buf(struct kgsl_device *device,
 	if (!metadata)
 		return -ENOMEM;
 
+	dma_set_max_seg_size(device->dev, UINT_MAX);
 	attach = dma_buf_attach(dmabuf, device->dev);
 
 	if (IS_ERR(attach)) {
@@ -5452,7 +5453,7 @@ void kgsl_shim_get_hwinfo(void *priv, u32 *chipid, u64 *gmem_size, u64 *gmem_bas
 		*gmem_base = adreno_dev->uche_gmem_base;
 	if (max_freq)
 		*max_freq = device->pwrctrl.num_pwrlevels ?
-			    device->pwrctrl.pwrlevels[0].gpu_freq : 818000000ULL;
+			    device->pwrctrl.pwrlevels[0].gpu_freq : 0;
 	if (faults)
 		*faults = device->reset_counter;
 	if (alwayson)
@@ -5564,9 +5565,11 @@ int kgsl_shim_map_sgt(void *priv, struct sg_table *sgt, size_t len, u64 *gpuaddr
 		return -ENOMEM;
 	}
 
+	dma_set_max_seg_size(device->dev, UINT_MAX);
 	attach = dma_buf_attach(dmabuf, device->dev);
 	if (IS_ERR(attach)) {
 		ret = PTR_ERR(attach);
+		LINDROID_LOG("kgsl_map_sgt: attach failed ret=%d len=%zu\n", ret, len);
 		kfree(metadata);
 		dma_buf_put(dmabuf);
 		kfree(entry);
@@ -5576,6 +5579,7 @@ int kgsl_shim_map_sgt(void *priv, struct sg_table *sgt, size_t len, u64 *gpuaddr
 	mapped_sgt = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
 	if (IS_ERR(mapped_sgt)) {
 		ret = PTR_ERR(mapped_sgt);
+		LINDROID_LOG("kgsl_map_sgt: map_attachment failed ret=%d len=%zu\n", ret, len);
 		dma_buf_detach(dmabuf, attach);
 		kfree(metadata);
 		dma_buf_put(dmabuf);
@@ -5713,14 +5717,10 @@ void kgsl_shim_get_va_range(void *priv, u64 *va_start, u64 *va_size)
 	if (!dev_priv || !dev_priv->process_priv || !dev_priv->process_priv->pagetable)
 		return;
 	pt = dev_priv->process_priv->pagetable;
-	if (pt->svm_end > pt->svm_start + SZ_1G) {
-		u64 lo = max_t(u64, pt->svm_start, 0x10000000ULL);
-		if (va_start) *va_start = lo;
-		if (va_size) *va_size = pt->svm_end - lo;
-	} else {
-		if (va_start) *va_start = pt->va_start;
-		if (va_size) *va_size = pt->va_end - pt->va_start;
-	}
+	if (va_start)
+		*va_start = pt->va_start;
+	if (va_size)
+		*va_size = pt->va_end - pt->va_start;
 }
 
 int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_gpuaddr)
@@ -5758,7 +5758,6 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 	}
 
 	kgsl_memdesc_init(device, &entry->memdesc,
-		KGSL_MEMFLAGS_USE_CPU_MAP |
 		FIELD_PREP(KGSL_CACHEMODE_MASK, KGSL_CACHEMODE_WRITEBACK));
 
 	metadata = kzalloc(sizeof(*metadata), GFP_KERNEL);
@@ -5768,6 +5767,7 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 		return -ENOMEM;
 	}
 
+	dma_set_max_seg_size(device->dev, UINT_MAX);
 	attach = dma_buf_attach(dmabuf, device->dev);
 	if (IS_ERR(attach)) {
 		ret = PTR_ERR(attach);
@@ -5806,18 +5806,20 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 	}
 	entry->priv = private;
 
-	ret = kgsl_mmu_set_svm_region(private->pagetable, req_gpuaddr, len);
-	if (ret) {
-		kgsl_process_private_put(private);
-		kgsl_sharedmem_free(&entry->memdesc);
-		kfree(entry);
-		return ret;
+	if (!kgsl_mmu_gpuaddr_in_range(private->pagetable, req_gpuaddr, len)) {
+		ret = kgsl_mmu_set_svm_region(private->pagetable, req_gpuaddr, len);
+		if (ret) {
+			kgsl_process_private_put(private);
+			kgsl_sharedmem_free(&entry->memdesc);
+			kfree(entry);
+			return ret;
+		}
 	}
 
 	entry->memdesc.gpuaddr = req_gpuaddr;
 	ret = kgsl_mmu_map(private->pagetable, &entry->memdesc);
 	if (ret) {
-		kgsl_mmu_put_gpuaddr(private->pagetable, &entry->memdesc);
+		entry->memdesc.gpuaddr = 0;
 		kgsl_process_private_put(private);
 		kgsl_sharedmem_free(&entry->memdesc);
 		kfree(entry);
@@ -5830,7 +5832,8 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 	spin_unlock(&private->mem_lock);
 	idr_preload_end();
 	if (id < 0) {
-		kgsl_mmu_put_gpuaddr(private->pagetable, &entry->memdesc);
+		kgsl_mmu_unmap(private->pagetable, &entry->memdesc);
+		entry->memdesc.gpuaddr = 0;
 		kgsl_process_private_put(private);
 		kgsl_sharedmem_free(&entry->memdesc);
 		kfree(entry);
@@ -5840,6 +5843,17 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 	kgsl_mem_entry_commit_process(entry);
 	kgsl_mem_entry_put(entry);
 	return 0;
+}
+
+unsigned long kgsl_shim_get_gpu_busy(void *priv)
+{
+	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_device *device;
+
+	if (!dev_priv || !dev_priv->device)
+		return 0;
+	device = dev_priv->device;
+	return (unsigned long)ktime_to_us(device->pwrctrl.clock_times[0]);
 }
 
 const struct kgsl_shim_backend_ops kgsl_backend_ops = {
@@ -5853,5 +5867,6 @@ const struct kgsl_shim_backend_ops kgsl_backend_ops = {
 	.get_va_range = kgsl_shim_get_va_range,
 	.unmap_gpuaddr = kgsl_shim_unmap_gpuaddr,
 	.submit_ibs = kgsl_shim_submit_ibs,
+	.get_gpu_busy = kgsl_shim_get_gpu_busy,
 };
 #endif /* CONFIG_QCOM_KGSL_MSM_DRM_SHIM */

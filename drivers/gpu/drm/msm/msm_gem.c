@@ -182,6 +182,7 @@ static void put_pages(struct drm_gem_object *obj)
 
 			sg_free_table(msm_obj->sgt);
 			kfree(msm_obj->sgt);
+			msm_obj->sgt = NULL;
 		}
 
 		if (use_pages(obj))
@@ -948,7 +949,7 @@ static void free_object(struct msm_gem_object *msm_obj)
 {
 	struct drm_gem_object *obj = &msm_obj->base;
 	struct drm_device *dev = obj->dev;
-	struct msm_drm_private *priv = dev->dev_private;
+	struct msm_drm_private *priv = msm_kgsl_shim_get_priv() ?: dev->dev_private;
 
 	WARN_ON(!mutex_is_locked(&dev->struct_mutex) && !(msm_kgsl_shim_get_priv() && mutex_is_locked(&msm_kgsl_shim_get_priv()->dev->struct_mutex)));
 

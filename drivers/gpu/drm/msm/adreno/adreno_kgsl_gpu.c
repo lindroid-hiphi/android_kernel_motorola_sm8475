@@ -246,7 +246,7 @@ static int adreno_kgsl_get_param(struct msm_gpu *gpu, uint32_t param, uint64_t *
 	case MSM_PARAM_MAX_FREQ: {
 		u64 mf = 0;
 		kgsl_backend->get_hwinfo(kgpu->kgsl_priv, NULL, NULL, NULL, NULL, &mf, NULL);
-		*value = mf ? mf : 818000000ULL;
+		*value = mf;
 		return 0;
 	}
 	case MSM_PARAM_TIMESTAMP:
@@ -263,16 +263,18 @@ static int adreno_kgsl_get_param(struct msm_gpu *gpu, uint32_t param, uint64_t *
 		return 0;
 	}
 	case MSM_PARAM_VA_START: {
-		u64 vs = 0x4000000000ULL, vsz = 0;
-		if (kgsl_backend->get_va_range)
-			kgsl_backend->get_va_range(kgpu->kgsl_priv, &vs, &vsz);
+		u64 vs = 0, vsz = 0;
+		if (!kgsl_backend->get_va_range)
+			return -EINVAL;
+		kgsl_backend->get_va_range(kgpu->kgsl_priv, &vs, &vsz);
 		*value = vs;
 		return 0;
 	}
 	case MSM_PARAM_VA_SIZE: {
-		u64 vs = 0, vsz = 0x1000000000ULL;
-		if (kgsl_backend->get_va_range)
-			kgsl_backend->get_va_range(kgpu->kgsl_priv, &vs, &vsz);
+		u64 vs = 0, vsz = 0;
+		if (!kgsl_backend->get_va_range)
+			return -EINVAL;
+		kgsl_backend->get_va_range(kgpu->kgsl_priv, &vs, &vsz);
 		*value = vsz;
 		return 0;
 	}
@@ -378,6 +380,10 @@ static void adreno_kgsl_recover(struct msm_gpu *gpu)
 
 static unsigned long adreno_kgsl_gpu_busy(struct msm_gpu *gpu)
 {
+	struct adreno_kgsl_gpu *kgpu = container_of(gpu, struct adreno_kgsl_gpu, base);
+
+	if (kgsl_backend && kgsl_backend->get_gpu_busy && kgpu->kgsl_priv)
+		return kgsl_backend->get_gpu_busy(kgpu->kgsl_priv);
 	return 0;
 }
 
@@ -427,12 +433,6 @@ struct msm_gpu *adreno_kgsl_gpu_create(struct drm_device *drm, struct platform_d
 
 	kgpu->kgsl_priv = priv;
 	kgsl_backend->get_hwinfo(priv, &kgpu->chipid, &kgpu->gmem_size, &kgpu->gmem_base, NULL, NULL, NULL);
-	if (!kgpu->chipid)
-		kgpu->chipid = 0x07030001;
-	if (!kgpu->gmem_size)
-		kgpu->gmem_size = SZ_2M;
-	if (!kgpu->gmem_base)
-		kgpu->gmem_base = 0x01000000ULL;
 
 	ret = kgsl_backend->drawctxt_create(priv,
 					KGSL_CONTEXT_TYPE_VK |
