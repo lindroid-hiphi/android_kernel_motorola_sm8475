@@ -315,7 +315,10 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	}
 	case DRM_MSM_GEM_NEW: {
 		struct drm_msm_gem_new *args = data;
-		ret = msm_gem_new_handle(shim_dev, file, args->size, args->flags & MSM_BO_FLAGS, &args->handle, NULL);
+		u32 kflags = args->flags & MSM_BO_FLAGS;
+		if (!(kflags & MSM_BO_CACHE_MASK))
+			kflags |= MSM_BO_WC;
+		ret = msm_gem_new_handle(shim_dev, file, args->size, kflags, &args->handle, NULL);
 		if (!ret) {
 			struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
 			if (obj) {
