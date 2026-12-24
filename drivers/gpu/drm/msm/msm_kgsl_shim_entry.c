@@ -309,14 +309,13 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	switch (nr) {
 	case DRM_MSM_GET_PARAM: {
 		struct drm_msm_param *args = data;
-		ret = (args->pipe == MSM_PIPE_3D0 && p->gpu) ?
+		ret = ((args->pipe == 0 || args->pipe == MSM_PIPE_3D0) && p->gpu) ?
 		      p->gpu->funcs->get_param(p->gpu, args->param, &args->value) : -EINVAL;
 		break;
 	}
 	case DRM_MSM_GEM_NEW: {
 		struct drm_msm_gem_new *args = data;
-		ret = (args->flags & ~MSM_BO_FLAGS) ? -EINVAL :
-		      msm_gem_new_handle(shim_dev, file, args->size, args->flags, &args->handle, NULL);
+		ret = msm_gem_new_handle(shim_dev, file, args->size, args->flags & MSM_BO_FLAGS, &args->handle, NULL);
 		if (!ret) {
 			struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
 			if (obj) {
@@ -329,7 +328,7 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 	case DRM_MSM_GEM_INFO: {
 		struct drm_msm_gem_info *args = data;
 		struct drm_gem_object *obj = drm_gem_object_lookup(file, args->handle);
-		struct msm_file_private *ctx = ctx_ptr;
+		struct msm_file_private *ctx = fctx;
 		struct msm_gem_object *msm_obj;
 
 		if (!obj) {
@@ -402,13 +401,21 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 				args->len = len;
 			}
 			break;
+		case 0x04: /* Mesa 25.0+ MSM_INFO_SET_IOVA */
 		case MSM_INFO_SET_IOVA: {
 			struct page **pgs;
-			if (!args->value || !ctx->aspace || !ctx->aspace->mmu) {
+			if (!ctx->aspace || !ctx->aspace->mmu) {
 				ret = -EINVAL;
 				break;
 			}
-			pgs = msm_gem_get_pages(obj);
+			if (!args->value) {
+				ret = 0;
+				break;
+			}
+			if (!msm_obj->sgt)
+				pgs = msm_gem_get_pages(obj);
+			else
+				pgs = NULL;
 			mutex_lock(&msm_obj->lock);
 			{
 				struct msm_gem_vma *vma;
@@ -420,9 +427,23 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 					}
 				}
 			}
-			if (IS_ERR(pgs) || !msm_obj->sgt) {
+			if (!msm_obj->sgt && IS_ERR(pgs)) {
 				mutex_unlock(&msm_obj->lock);
-				ret = IS_ERR(pgs) ? PTR_ERR(pgs) : -EINVAL;
+				ret = PTR_ERR(pgs);
+				break;
+			}
+			if (!msm_obj->sgt && pgs) {
+				int npages = obj->size >> PAGE_SHIFT;
+				struct sg_table *nsgt = kmalloc(sizeof(*nsgt), GFP_KERNEL);
+				if (nsgt && !sg_alloc_table_from_pages(nsgt, pgs, npages, 0,
+						(size_t)npages << PAGE_SHIFT, GFP_KERNEL))
+					msm_obj->sgt = nsgt;
+				else
+					kfree(nsgt);
+			}
+			if (!msm_obj->sgt) {
+				mutex_unlock(&msm_obj->lock);
+				ret = -ENOMEM;
 				break;
 			}
 			ret = kgsl_shim_map_fixed_iova(ctx->aspace->mmu, msm_obj->sgt, obj->size, args->value);
@@ -447,6 +468,9 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 				}
 			}
 			mutex_unlock(&msm_obj->lock);
+			if (ret)
+				pr_err("msm_shim: SET_IOVA fail ret=%d val=0x%llx size=%zu flags=0x%x\n",
+				       ret, args->value, obj->size, msm_obj->flags);
 			break;
 		}
 		case 0x06: /* MSM_INFO_SET_METADATA */
@@ -454,6 +478,7 @@ static long shim_ioctl(struct drm_device *dev, struct drm_file *file, void *ctx_
 			ret = 0;
 			break;
 		default:
+			pr_err("msm_shim: GEM_INFO unknown info=0x%x val=0x%llx\n", args->info, args->value);
 			ret = -EINVAL;
 			break;
 		}

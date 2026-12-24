@@ -260,11 +260,11 @@ static int drm_getcap(struct drm_device *dev, void *data, struct drm_file *file_
 		return 0;
 	case DRM_CAP_SYNCOBJ:
 		req->value = drm_core_check_feature(dev, DRIVER_SYNCOBJ) ||
-			     (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container());
+			     ((drm_lindroid_is_msm_card0(dev) || dev->render) && drm_lindroid_in_container());
 		return 0;
 	case DRM_CAP_SYNCOBJ_TIMELINE:
 		req->value = drm_core_check_feature(dev, DRIVER_SYNCOBJ_TIMELINE) ||
-			     (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container());
+			     ((drm_lindroid_is_msm_card0(dev) || dev->render) && drm_lindroid_in_container());
 		return 0;
 	}
 
@@ -526,9 +526,9 @@ int drm_version(struct drm_device *dev, void *data,
 	const char *drv_name = dev->driver->name;
 	int err;
 
-	if (drm_lindroid_is_msm_card0(dev) && drm_lindroid_in_container()) {
+	if ((drm_lindroid_is_msm_card0(dev) || dev->render) && drm_lindroid_in_container()) {
 		version->version_major = 1;
-		version->version_minor = 6;
+		version->version_minor = 12;
 		version->version_patchlevel = 0;
 		drv_name = "msm";
 	} else {

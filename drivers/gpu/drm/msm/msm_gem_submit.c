@@ -803,6 +803,7 @@ int msm_ioctl_gem_submit(struct drm_device *dev, void *data,
 		}
 	}
 
+	wmb();
 	if (drm_lindroid_in_container()) {
 		LINDROID_LOG("msm_shim: BEFORE msm_gpu_submit nr_bos=%u nr_cmds=%u\n", submit->nr_bos, submit->nr_cmds); LINDROID_DELAY();
 		}

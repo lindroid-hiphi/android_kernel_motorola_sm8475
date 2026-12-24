@@ -5626,10 +5626,32 @@ int kgsl_shim_map_sgt(void *priv, struct sg_table *sgt, size_t len, u64 *gpuaddr
 void kgsl_shim_unmap_gpuaddr(void *priv, u64 gpuaddr)
 {
 	struct kgsl_device_private *dev_priv = priv;
+	struct kgsl_process_private *private;
+	struct kgsl_mem_entry *entry = NULL, *cur;
 	struct kgsl_sharedmem_free req = { .gpuaddr = gpuaddr };
+	int id;
 
 	if (!dev_priv || !gpuaddr)
 		return;
+	private = dev_priv->process_priv;
+	if (private && private->pagetable && gpuaddr < private->pagetable->va_start) {
+		spin_lock(&private->mem_lock);
+		idr_for_each_entry(&private->mem_idr, cur, id) {
+			if (GPUADDR_IN_MEMDESC(gpuaddr, &cur->memdesc)) {
+				if (!cur->pending_free)
+					entry = kgsl_mem_entry_get(cur);
+				break;
+			}
+		}
+		spin_unlock(&private->mem_lock);
+		if (entry) {
+			kgsl_mmu_unmap(private->pagetable, &entry->memdesc);
+			entry->memdesc.gpuaddr = 0;
+			gpumem_free_entry(entry);
+			kgsl_mem_entry_put(entry);
+			return;
+		}
+	}
 	kgsl_ioctl_sharedmem_free(dev_priv, IOCTL_KGSL_SHAREDMEM_FREE, &req);
 }
 
@@ -5803,7 +5825,7 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 	entry->memdesc.size = len;
 	entry->memdesc.sgt = mapped_sgt;
 	entry->memdesc.ops = &kgsl_dmabuf_ops;
-	entry->memdesc.flags |= (uint64_t)KGSL_MEMFLAGS_USERMEM_ION;
+	entry->memdesc.flags |= (uint64_t)(KGSL_MEMFLAGS_USERMEM_ION | KGSL_MEMFLAGS_USE_CPU_MAP);
 	add_dmabuf_list(metadata);
 
 	if (!kgsl_process_private_get(private)) {
@@ -5813,20 +5835,21 @@ int kgsl_shim_map_sgt_at(void *priv, struct sg_table *sgt, size_t len, u64 req_g
 	}
 	entry->priv = private;
 
-	if (!kgsl_mmu_gpuaddr_in_range(private->pagetable, req_gpuaddr, len)) {
-		ret = kgsl_mmu_set_svm_region(private->pagetable, req_gpuaddr, len);
-		if (ret) {
-			kgsl_process_private_put(private);
-			kgsl_sharedmem_free(&entry->memdesc);
-			kfree(entry);
-			return ret;
-		}
+	if (!IS_ALIGNED(req_gpuaddr, PAGE_SIZE) || req_gpuaddr < SZ_1M) {
+		kgsl_process_private_put(private);
+		kgsl_sharedmem_free(&entry->memdesc);
+		kfree(entry);
+		return -EINVAL;
 	}
 
 	entry->memdesc.pagetable = private->pagetable;
 	entry->memdesc.gpuaddr = req_gpuaddr;
 	ret = kgsl_mmu_map(private->pagetable, &entry->memdesc);
+	if (!ret)
+		kgsl_cache_range_op(&entry->memdesc, 0, entry->memdesc.size, KGSL_CACHE_OP_CLEAN);
 	if (ret) {
+		pr_err("kgsl_map_sgt_at: kgsl_mmu_map failed ret=%d gpuaddr=0x%llx len=%zu\n",
+		       ret, req_gpuaddr, len);
 		entry->memdesc.gpuaddr = 0;
 		kgsl_process_private_put(private);
 		kgsl_sharedmem_free(&entry->memdesc);

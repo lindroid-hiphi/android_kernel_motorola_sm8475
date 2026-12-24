@@ -260,6 +260,18 @@ int adreno_get_param(struct msm_gpu *gpu, uint32_t param, uint64_t *value)
 	case MSM_PARAM_FAULTS:
 		*value = gpu->global_faults;
 		return 0;
+	case MSM_PARAM_EN_VM_BIND:
+	    *value = 0;
+	    return 0;
+	case MSM_PARAM_AQE:
+	    *value = 0;
+	    return 0;
+	case MSM_PARAM_GMEM_BASE_V2:
+	    *value = adreno_gpu->gmem;  /* same as GMEM_BASE */
+	    return 0;
+	case MSM_PARAM_VDSO_IOVA:
+	    *value = 0;
+	    return 0;
 	default:
 		DBG("%s: invalid param: %u", gpu->name, param);
 		return -EINVAL;

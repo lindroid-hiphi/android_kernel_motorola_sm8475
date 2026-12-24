@@ -278,6 +278,12 @@ static int adreno_kgsl_get_param(struct msm_gpu *gpu, uint32_t param, uint64_t *
 		*value = flt;
 		return 0;
 	}
+	case 0x10: /* MSM_PARAM_HIGHEST_BANK_BIT */
+		*value = 15;
+		return 0;
+	case 0x11: /* MSM_PARAM_RAYTRACING */
+		*value = 0;
+		return 0;
 	default:
 		return -EINVAL;
 	}
